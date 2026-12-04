@@ -6,6 +6,7 @@ import { theme } from '../../theme.js';
 import { useViewOnly } from '../../lib/viewOnly.js';
 import { TenantLink } from '../../tenant-link.js';
 import { networkErrorCode } from './BookCreatorDialog.js';
+import { BrandBadge } from '../../lib/BrandBadge.js';
 
 interface PartnershipRequest {
   id: string;
@@ -18,6 +19,9 @@ interface PartnershipRequest {
   creatorName: string;
   creatorHandle: string | null;
   creatorBio: string | null;
+  /** 'brand' when the applicant is another brand's promoter profile.
+   *  Absent on a Network that predates them. */
+  creatorKind?: 'person' | 'brand';
   offeringId: string;
   offeringTitle: string;
 }
@@ -56,15 +60,18 @@ function RequestList({ statusFilter }: { statusFilter: string }) {
   const [actionError, setActionError] = useState<string | null>(null);
   // Approving makes the creator a partner, which needs an active plan.
   const [planNeeded, setPlanNeeded] = useState(false);
+  // A self-hosted brand needs a Network subscription to approve.
+  const [subscriptionNeeded, setSubscriptionNeeded] = useState(false);
 
   const approve = useMutation({
     mutationFn: ({ id, decisionNote }: { id: string; decisionNote?: string }) =>
       api(`/admin/network/requests/${id}/approve`, { method: 'POST', body: { decisionNote } }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['network-requests'] }),
     onError: (err) => {
-      const plan = networkErrorCode(err) === 'plan_required';
-      setPlanNeeded(plan);
-      setActionError(plan ? null : approveErrorMessage(err));
+      const code = networkErrorCode(err);
+      setPlanNeeded(code === 'plan_required');
+      setSubscriptionNeeded(code === 'billing_required');
+      setActionError(code === 'plan_required' || code === 'billing_required' ? null : approveErrorMessage(err));
     },
   });
   const reject = useMutation({
@@ -73,6 +80,7 @@ function RequestList({ statusFilter }: { statusFilter: string }) {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['network-requests'] }),
     onError: (err) => {
       setPlanNeeded(false);
+      setSubscriptionNeeded(false);
       setActionError(err instanceof ApiError ? err.message : 'failed');
     },
   });
@@ -95,6 +103,13 @@ function RequestList({ statusFilter }: { statusFilter: string }) {
         <Card style={{ marginBottom: 16 }}>
           <TenantLink to="/admin/billing" style={{ fontSize: 13, color: theme.accentText }}>
             Activate your plan to approve
+          </TenantLink>
+        </Card>
+      )}
+      {subscriptionNeeded && (
+        <Card style={{ marginBottom: 16 }}>
+          <TenantLink to="/admin/network/billing" style={{ fontSize: 13, color: theme.accentText }}>
+            Subscribe to the Network to approve
           </TenantLink>
         </Card>
       )}
@@ -131,6 +146,7 @@ function RequestRow({
       <div style={{ display: 'flex', alignItems: 'baseline', gap: 12 }}>
         <h3 style={{ marginTop: 0, marginBottom: 4, flex: 1 }}>
           {request.creatorName} {request.creatorHandle && <span style={{ color: theme.textMuted, fontWeight: 400 }}>@{request.creatorHandle}</span>}
+          {request.creatorKind === 'brand' && <> <BrandBadge /></>}
         </h3>
         <span style={{ fontSize: 12, color: theme.textMuted }}>
           {new Date(request.createdAt).toLocaleDateString()}

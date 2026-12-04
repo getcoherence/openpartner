@@ -27,6 +27,7 @@ import { useSearchParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, Users, X } from 'lucide-react';
 import { api } from '../../api.js';
+import { BrandBadge } from '../../lib/BrandBadge.js';
 import { Button, Card, EmptyState, ErrorBanner, Input, Label, Page, Select, Textarea } from '../../ui.js';
 import { alpha, theme } from '../../theme.js';
 import { countryOptions } from '../../lib/CountryField.js';
@@ -65,6 +66,8 @@ interface PlatformRow {
 interface DirectoryRow {
   id: string;
   name: string;
+  /** 'brand': another brand's promoter profile. Absent on an older Network. */
+  kind?: 'person' | 'brand';
   handle: string;
   avatarUrl: string | null;
   bio: string | null;
@@ -486,7 +489,7 @@ export function AdminNetworkCreators() {
           )}
         </div>
       </div>
-      <ErrorBanner error={list.error} />
+      <ErrorBanner error={networkErrorCode(list.error) === 'billing_required' ? 'Subscribe under Network → Billing to use the Network.' : list.error} />
 
       {sideBySide ? (
         <div
@@ -715,7 +718,12 @@ function MemberRow({ creator, selected, onSelect }: { creator: DirectoryRow; sel
           </div>
         )
       }
-      meta={<span style={{ color: theme.textMuted, fontSize: 12, fontFamily: theme.fontMono }}>@{creator.handle}</span>}
+      meta={
+        <>
+          <span style={{ color: theme.textMuted, fontSize: 12, fontFamily: theme.fontMono }}>@{creator.handle}</span>
+          {creator.kind === 'brand' && <BrandBadge />}
+        </>
+      }
       line={creator.bio}
       channels={
         creator.platforms.length > 0
@@ -869,6 +877,7 @@ const INVITE_ERROR_TEXT: Record<string, string> = {
   creator_not_found: 'This creator is no longer available (deleted account?).',
   already_invited: 'You already invited them to this offering.',
   plan_required: 'Activate your plan on Billing to invite creators.',
+  billing_required: 'Subscribe under Network → Billing to invite creators.',
 };
 
 function InviteDialog({ creator, onClose }: { creator: DirectoryRow; onClose: () => void }) {
