@@ -19,7 +19,7 @@ import {
 } from '../campaign-marketplace-sync.js';
 import { requireAdmin, requireAuth } from '../auth.js';
 import { tenantOf } from '../tenancy.js';
-import { auditChanges } from '../audit-log.js';
+import { auditChanges, skipAudit } from '../audit-log.js';
 import { campaignAcceptsNewActivity } from '../campaign-lifecycle.js';
 import { getWhiteLabelState } from '../white-label.js';
 import { customerRewardDelivery } from '../customer-rewards.js';
@@ -628,11 +628,20 @@ programsRouter.patch('/programs/:id', requireAuth, requireAdmin, async (req, res
   }
 
   // White-label tenants are isolated from the marketplace — pin the flag
-  // false on every edit (also normalizes pre-white-label rows still
-  // carrying true, so a lapsed add-on can't resurrect a stale listing) and
-  // skip the marketplace-description requirement their UI can't satisfy.
-  if ((await getWhiteLabelState(db, tenantId)).effective) {
+  // false whenever the edit or the row would leave it true (this also
+  // normalizes pre-white-label rows still carrying true, so a lapsed add-on
+  // can't resurrect a stale listing) and skip the marketplace-description
+  // requirement their UI can't satisfy.
+  if ((patch.shareOnNetwork ?? existing.shareOnNetwork) && (await getWhiteLabelState(db, tenantId)).effective) {
     patch.shareOnNetwork = false;
+  }
+
+  // Nothing to change (`{}`, or only fields the schema doesn't know): answer
+  // the program as it is. Knex refuses an empty update, and there's nothing
+  // to check, re-sync to the Network or put on the audit log.
+  if (Object.keys(patch).length === 0) {
+    skipAudit(req);
+    return res.json({ ...existing, ...destinationWarnings(existing.destinationUrl) });
   }
 
   // Marketplace description is required when shareOnNetwork=true.

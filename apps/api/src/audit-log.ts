@@ -16,7 +16,8 @@
  *
  * Bodies are never stored: only the names of their top-level fields, since
  * they carry passwords, secrets and payout details. A route that wants the
- * values of a change on record calls auditChanges with the row as it was.
+ * values of a change on record calls auditChanges with the row as it was;
+ * one that turns out to change nothing calls skipAudit.
  */
 
 import type { Request, Response } from 'express';
@@ -264,6 +265,8 @@ declare global {
     interface Request {
       /** Set once auditRequest has queued this request's entry. */
       auditQueued?: boolean;
+      /** The write changed nothing, so it keeps no entry (skipAudit). */
+      auditSkipped?: boolean;
       /** What changed, for the entry (auditChanges). */
       auditChangeSource?: { table: string; where: Record<string, unknown>; before: Record<string, unknown> | null };
     }
@@ -307,7 +310,7 @@ export function auditRequest(req: Request, res: Response): void {
   if (isRead ? !AUDITED_READS.has(key) : key in NOT_AUDITED) return;
   req.auditQueued = true;
   beforeCommit(req, async (trx, body) => {
-    if (res.statusCode >= 400) return;
+    if (res.statusCode >= 400 || req.auditSkipped) return;
     const actor = actorOf(req);
     if (!actor) return;
     const tenantId = req.tenantId!;
@@ -340,6 +343,12 @@ export function auditChanges(
   before: object | null | undefined,
 ): void {
   req.auditChangeSource = { table, where, before: (before as Record<string, unknown> | null | undefined) ?? null };
+}
+
+/** For a write that turned out to change nothing, such as a PATCH with
+ *  no fields in it: keep no entry, as for a refused one. */
+export function skipAudit(req: Request): void {
+  req.auditSkipped = true;
 }
 
 async function changesOf(trx: Knex, req: Request): Promise<Record<string, unknown> | null> {
