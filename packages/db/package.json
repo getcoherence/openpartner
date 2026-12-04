@@ -20,7 +20,7 @@
     "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/node": "^25.9.9",
+    "@types/node": "^25.9.12",
     "@types/pg": "^8.23.1",
     "dotenv": "^16.4.5",
     "tsx": "^4.23.15",
