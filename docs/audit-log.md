@@ -35,7 +35,9 @@ before commit and keeps each field the body named whose value changed.
 request it admits:
 
 - **Writes** by an admin session, an API key or the operator key, when they
-  succeed (status below 400). A refused write leaves no entry.
+  succeed (status below 400). A refused write leaves no entry, and so does
+  one that changes nothing (a `PATCH /programs/:id` with no fields in it
+  calls `skipAudit`).
 - **Reads that hand over bulk data or credentials** (`AUDITED_READS`): the
   JSON, SQL and per-table exports, a payout file, a partner's payout
   details, a partner's postback URL, and the audit log's own CSV.
