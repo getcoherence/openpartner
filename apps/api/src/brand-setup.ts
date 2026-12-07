@@ -51,7 +51,7 @@ export interface BrandSetup {
 export const SETUP_STEP_LABELS: Record<SetupStepKey, string> = {
   program: 'Create your first program',
   listing: 'List your program on the OpenPartner marketplace',
-  tracking: 'Install tracking and send a test click so partners get credited',
+  tracking: 'Verify tracking: send a test click and link it to a customer (script, Stripe checkout or API)',
   partners: 'Invite your first partner',
 };
 

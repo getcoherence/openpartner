@@ -873,7 +873,7 @@ function BrandOnboarding() {
           {
             done: data.trackingInstalled,
             label: 'Verify conversion tracking',
-            hint: 'Install the tracking script, then send a test click. Partners can join once it reaches your signup.',
+            hint: 'Send a test click and link it to a customer, with the tracking script, a Stripe checkout or a conversion call. Partners can join once it passes.',
             href: `${tenantBase}/admin/tracking-health`,
           },
         ]),
