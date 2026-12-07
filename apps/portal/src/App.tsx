@@ -10,6 +10,7 @@ import {
   Tag,
   ShieldCheck,
   Download,
+  LifeBuoy,
   LogOut,
   Webhook,
   Settings,
@@ -585,6 +586,8 @@ export function Sidebar({ principal, variant = 'sidebar' }: { principal: Princip
   const showRecruiting = useShowRecruiting(principal);
   // Pages that need partners stay locked until the brand can take them.
   const locked = useSetupLock(principal.role === 'admin');
+  // An admin's help comes from the platform; a partner's from the brand.
+  const platformSupport = usePlatformSupport(principal.role === 'admin');
   const isDrawer = variant === 'drawer';
 
   return (
@@ -727,9 +730,9 @@ export function Sidebar({ principal, variant = 'sidebar' }: { principal: Princip
         Sign out
       </button>
 
-      {supportEmail && (
+      {(platformSupport ?? supportEmail) && (
         <a
-          href={`mailto:${supportEmail}`}
+          href={`mailto:${platformSupport ?? supportEmail}`}
           style={{
             display: 'flex',
             alignItems: 'center',
@@ -741,8 +744,8 @@ export function Sidebar({ principal, variant = 'sidebar' }: { principal: Princip
             textDecoration: 'none',
           }}
         >
-          <Mail size={11} />
-          {supportEmail}
+          {platformSupport ? <LifeBuoy size={11} /> : <Mail size={11} />}
+          {platformSupport ? `Help: ${platformSupport}` : supportEmail}
         </a>
       )}
 
@@ -1479,6 +1482,18 @@ function useSetupLock(enabled: boolean): string | null {
   return data.reason === 'review'
     ? 'Unlocks once your brand is approved and your tracking is verified'
     : 'Unlocks once your tracking is verified: send a test click from Tracking health';
+}
+
+/** The platform's support address, on a hosted brand whose operator set one. */
+function usePlatformSupport(enabled: boolean): string | null {
+  const { data } = useQuery({
+    queryKey: ['admin-platform-support'],
+    queryFn: () => api<{ email: string | null }>('/admin/platform-support'),
+    enabled,
+    staleTime: 10 * 60_000,
+    retry: false,
+  });
+  return data?.email ?? null;
 }
 
 function NetworkNav({ locked }: { locked: string | null }) {

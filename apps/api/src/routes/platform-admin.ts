@@ -144,6 +144,8 @@ import {
   setTrackingGateSettings,
   getSetupWizardSettings,
   setSetupWizardSettings,
+  getSupportSettings,
+  setSupportSettings,
   SETUP_WIZARD_HINT_MAX,
 } from '../platform-settings.js';
 import { trackingGateEnforced, trackingVerifiedFor } from '../tracking-verification.js';
@@ -1512,6 +1514,30 @@ platformAdminRouter.put(
     const actor = req.platformAdminActor!;
     const settings = await setSetupWizardSettings(db, body.data, actor.email);
     await writeAudit(db, { actor, action: 'setup_wizard.settings', targetType: 'platform', detail: { ...settings } });
+    res.json({ settings });
+  },
+);
+
+// --------------------------------------------------------------------------
+// Support address (platform-settings.ts): the Help link brand admins see.
+// --------------------------------------------------------------------------
+
+platformAdminRouter.get('/platform-admin/support', requirePlatformAdmin, async (_req, res) => {
+  res.json({ settings: await getSupportSettings(db) });
+});
+
+const supportSettingsSchema = z.object({ email: z.string().trim().toLowerCase().email().max(254).nullable() }).strict();
+
+platformAdminRouter.put(
+  '/platform-admin/support',
+  requirePlatformAdmin,
+  requirePlatformAdminWrite,
+  async (req, res) => {
+    const body = supportSettingsSchema.safeParse(req.body ?? {});
+    if (!body.success) return res.status(400).json({ error: 'invalid_body', detail: body.error.flatten() });
+    const actor = req.platformAdminActor!;
+    const settings = await setSupportSettings(db, body.data, actor.email);
+    await writeAudit(db, { actor, action: 'support.settings', targetType: 'platform', detail: { ...settings } });
     res.json({ settings });
   },
 );

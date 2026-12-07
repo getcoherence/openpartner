@@ -25,7 +25,7 @@ import { brandSetupFor } from '../brand-setup.js';
 import { getWhiteLabelState } from '../white-label.js';
 import { WIZARD_LAST_STEP, readOnboardingSettings, saveOnboardingSettings } from '../onboarding-settings.js';
 import { db as platformDb } from '../db.js';
-import { getSetupWizardSettings, getTrackingGateSettings } from '../platform-settings.js';
+import { getSetupWizardSettings, getSupportSettings, getTrackingGateSettings } from '../platform-settings.js';
 import { isTrackingVerified } from '../tracking-verification.js';
 
 export const onboardingRouter = Router();
@@ -259,6 +259,15 @@ onboardingRouter.get('/admin/setup-lock', requireAuth, requireAdmin, async (req,
     trackingVerified: verified,
     trackingGateFrom: enforceFrom,
   });
+});
+
+/**
+ * The address a brand admin writes to for help with the platform itself
+ * (platform-settings.ts), for the sidebar's Help link. Hosted only: null on
+ * a single-tenant install, and until an operator sets one.
+ */
+onboardingRouter.get('/admin/platform-support', requireAuth, requireAdmin, async (_req, res) => {
+  res.json({ email: getTenancyMode() === 'multi' ? (await getSupportSettings(platformDb)).email : null });
 });
 
 export const onboardingSettingsSchema = z.object({

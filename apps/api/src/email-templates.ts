@@ -527,8 +527,9 @@ export function brandApprovedEmail(
       ? [
           `Good news — ${brandName} has been approved on OpenPartner. Your`,
           `partner links now redirect. Partners can join once your tracking is`,
-          `verified: install the tracking script, then send a test click from`,
-          `Tracking health.`,
+          `verified: send a test click from Tracking health and link it to a`,
+          `customer, with the tracking script, a Stripe checkout or a conversion`,
+          `call.`,
         ]
       : [
           `Good news — ${brandName} has been approved on OpenPartner. Your`,
@@ -1123,6 +1124,8 @@ export function brandSetupReminderEmail(opts: {
   dashboardUrl: string;
   unsubscribeUrl: string;
   pendingReview: boolean;
+  /** The tracking step is among `missing`. */
+  trackingOpen: boolean;
 }): EmailTemplate {
   const left = opts.missing.length;
   const subject =
@@ -1142,7 +1145,9 @@ export function brandSetupReminderEmail(opts: {
     ``,
     ...(opts.pendingReview
       ? [
-          `Your brand is still in our review queue. You can finish all of this now, and it goes live the moment you're approved.`,
+          opts.trackingOpen
+            ? `Your brand is still in our review queue. We approve a brand once its tracking is verified, so do the test click first.`
+            : `Your brand is still in our review queue. You can finish all of this now, and it goes live the moment you're approved.`,
           ``,
         ]
       : []),
@@ -1190,7 +1195,7 @@ export function trackingRequiredNoticeEmail(opts: {
     `  - New partners can't join your programs. Partners you already have keep their links and earnings.`,
     ...(opts.listed ? [`  - Your programs are hidden from the OpenPartner marketplace.`] : []),
     ``,
-    `To verify, install the tracking script on your site, then send a test click from Tracking health. It takes a few minutes:`,
+    `To verify, send a test click from Tracking health and link it to a customer. The tracking script on your site does that, and so does a Stripe checkout or a conversion call from your server. It takes a few minutes:`,
     ``,
     opts.trackingHealthUrl,
     ``,
