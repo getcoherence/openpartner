@@ -668,6 +668,33 @@ export function opsBrandNeedsReviewEmail(
   return { subject, text, html: wrap(text, reviewUrl, 'Review brand') };
 }
 
+/** Platform ops: a brand in review has a program and verified tracking, so
+ *  the wait is now ours (brand-ready-for-review.ts). */
+export function opsBrandReadyForReviewEmail(
+  brandName: string,
+  slug: string,
+  adminEmails: string[],
+  reviewUrl: string,
+): EmailTemplate {
+  const subject = `[Review] ${brandName} (${slug}) finished setup: waiting on approval`;
+  const text = [
+    `${brandName} has finished every setup step and is waiting on your approval:`,
+    ``,
+    `  Brand:     ${brandName}`,
+    `  Slug:      ${slug}`,
+    `  Admin:     ${adminEmails.length ? adminEmails.join(', ') : '(none on file)'}`,
+    `  Program:   created`,
+    `  Tracking:  verified`,
+    ``,
+    `The brand has been told it is in review and will hear by email.`,
+    ``,
+    `Approve or reject it in the ops console:`,
+    ``,
+    reviewUrl,
+  ].join('\n');
+  return { subject, text, html: wrap(text, reviewUrl, 'Review brand') };
+}
+
 /** Platform ops: an existing brand, asked where it's based, named a
  *  country the platform doesn't serve (or answered from one). Ops close it
  *  through the review console. */

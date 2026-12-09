@@ -139,7 +139,7 @@ export function SignupPage() {
           </div>
         </div>
       )}
-      <ReviewNotice>New brands are reviewed before going live. You can set up your programs in the meantime.</ReviewNotice>
+      <ReviewNotice>Create a program and set up tracking, then we approve your brand.</ReviewNotice>
       {providers.googleStartUrl && (
         <>
           {/* Google signs the person in first; with no brand yet,

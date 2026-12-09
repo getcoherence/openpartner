@@ -89,7 +89,7 @@ const { __setMailerForTests } = await import('../mailer.js');
 const { checkoutTrialEnd } = await import('../billing-plan.js');
 const { deferChargeWhilePendingReview, reconcileTenantSubscriptions } = await import('../billing-lifecycle.js');
 const { rejectBrand } = await import('../brand-review.js');
-const { setupWizardStatus } = await import('../routes/onboarding.js');
+const { setupWizardRequired, setupWizardStatus } = await import('../routes/onboarding.js');
 const { __resetDeveloperMailLimit } = await import('../routes/tracking-health.js');
 const { getSetupWizardSettings, setSetupWizardSettings, SETUP_WIZARD_DEFAULTS } = await import('../platform-settings.js');
 
@@ -222,11 +222,29 @@ describe('setupWizardStatus', () => {
   it('leaves a brand that set itself up before the wizard alone', () => {
     expect(setupWizardStatus({ ...base, campaignCount: 2, firstProgramId: 'p1' }).available).toBe(false);
   });
+  it('holds a hosted brand in review in the wizard, whatever the switch, "Finish later" or a finished wizard say', () => {
+    const held = { ...base, enabled: false, campaignCount: 2, firstProgramId: 'p1', exitedAt: 'x', completedAt: 'y', required: true };
+    expect(setupWizardStatus(held)).toMatchObject({ available: true, redirect: true, required: true });
+    // A self-hosted install is its own operator: never held.
+    expect(setupWizardStatus({ ...held, multiTenant: false })).toMatchObject({ available: false, redirect: false, required: false });
+    expect(setupWizardStatus(base).required).toBe(false);
+  });
+  it('the hold lasts until the brand has a program and verified tracking, and ends on approval', () => {
+    const pending = { approvalStatus: 'pending' as const, campaignCount: 1, trackingInstalled: false };
+    expect(setupWizardRequired(pending)).toBe(true);
+    expect(setupWizardRequired({ ...pending, campaignCount: 0, trackingInstalled: true })).toBe(true);
+    expect(setupWizardRequired({ ...pending, trackingInstalled: true })).toBe(false);
+    // "Approve anyway" is the way out for a brand that can't verify yet.
+    expect(setupWizardRequired({ ...pending, approvalStatus: 'approved' })).toBe(false);
+    expect(setupWizardRequired({ ...pending, approvalStatus: 'rejected' })).toBe(false);
+  });
 });
 
 describe.skipIf(skipIntegration)('wizard status and progress', () => {
+  // The optional wizard is an approved brand's: one still in review is held
+  // in it whatever the switch says (below).
   it('is off until an operator turns it on', async () => {
-    const b = await brand();
+    const b = await brand({ approvalStatus: 'approved' });
     expect((await status(b.slug)).wizard).toMatchObject({ available: false, redirect: false });
     expect(await getSetupWizardSettings(db)).toEqual(SETUP_WIZARD_DEFAULTS);
   });
@@ -276,7 +294,7 @@ describe.skipIf(skipIntegration)('wizard status and progress', () => {
 
   it('"Finish later" stops the redirect but keeps the wizard on offer; finishing ends it', async () => {
     await setSetupWizardSettings(db, { enabled: true }, 'ops@openpartner.test');
-    const b = await brand();
+    const b = await brand({ approvalStatus: 'approved' });
     await onboarding(b.slug, { wizardStarted: true, wizardStep: 1 });
     await program(b.id);
 
@@ -293,9 +311,31 @@ describe.skipIf(skipIntegration)('wizard status and progress', () => {
 
   it('never opens for a brand that already has a program and never started it', async () => {
     await setSetupWizardSettings(db, { enabled: true }, 'ops@openpartner.test');
-    const b = await brand();
+    const b = await brand({ approvalStatus: 'approved' });
     await program(b.id);
     expect((await status(b.slug)).wizard).toMatchObject({ available: false, redirect: false });
+  });
+
+  it('holds a brand in review until it has a program and verified tracking, with the switch off', async () => {
+    const b = await brand();
+    expect((await status(b.slug)).wizard).toMatchObject({ available: true, redirect: true, required: true });
+
+    // A program isn't enough, and neither "Finish later" nor finishing lets it out.
+    await program(b.id);
+    await onboarding(b.slug, { wizardExited: true });
+    await onboarding(b.slug, { wizardCompleted: true });
+    expect((await status(b.slug)).wizard).toMatchObject({ available: true, redirect: true, required: true });
+
+    // The test click passes: its steps are done, and the portal opens.
+    await db(TABLES.Tenant).where({ id: b.id }).update({ trackingTestPassedAt: new Date() });
+    expect((await status(b.slug)).wizard).toMatchObject({ available: false, redirect: false, required: false });
+  });
+
+  it('an operator approving a brand that never verified lets it out', async () => {
+    const b = await brand();
+    await program(b.id);
+    await db(TABLES.Tenant).where({ id: b.id }).update({ approvalStatus: 'approved' });
+    expect((await status(b.slug)).wizard).toMatchObject({ redirect: false, required: false });
   });
 
   it('the Programs page default for two-tier is still off', async () => {
@@ -561,5 +601,80 @@ describe.skipIf(skipIntegration)('send to a developer', () => {
     expect((await send(other.slug, { email: 'dev@example.com' })).status).toBe(200);
     __resetDeveloperMailLimit(b.id);
     __resetDeveloperMailLimit(other.id);
+  });
+});
+
+/**
+ * A brand held in the wizard is told "In review" the moment its steps are
+ * done. That used to reach nobody: the operator only saw it by opening the
+ * Brands tab. The sweep emails the ops inbox once per brand.
+ */
+describe.skipIf(skipIntegration)('ops alert: a brand in review finished its steps', () => {
+  const ALERTED = 'brand_ready_for_review_alerted';
+  let sent: Array<{ to: string; subject: string; text: string }>;
+
+  beforeEach(async () => {
+    const { __setMailerForTests } = await import('../mailer.js');
+    sent = [];
+    __setMailerForTests({ send: async (_ctx, msg) => void sent.push(msg) });
+    process.env.PLATFORM_OPS_EMAIL = 'ops-inbox@openpartner.test';
+  });
+  afterEach(async () => {
+    const { __setMailerForTests } = await import('../mailer.js');
+    __setMailerForTests(null);
+    delete process.env.PLATFORM_OPS_EMAIL;
+    await db(TABLES.PlatformSetting).where({ key: ALERTED }).del();
+  });
+
+  const run = async () => (await import('../brand-ready-for-review.js')).alertOpsToBrandsReadyForReview();
+  const about = (slug: string) => sent.filter((m) => m.to === 'ops-inbox@openpartner.test' && m.subject.includes(slug));
+
+  it('emails ops once, when the brand has both a program and verified tracking', async () => {
+    const b = await brand();
+    await run();
+    expect(about(b.slug)).toHaveLength(0);
+
+    // A program alone isn't the steps done.
+    await program(b.id);
+    await run();
+    expect(about(b.slug)).toHaveLength(0);
+
+    await db(TABLES.Tenant).where({ id: b.id }).update({ trackingTestPassedAt: new Date() });
+    const first = await run();
+    expect(first.alerted).toBeGreaterThanOrEqual(1);
+    const [mail] = about(b.slug);
+    expect(mail?.subject).toBe(`[Review] Brand ${b.slug} (${b.slug}) finished setup: waiting on approval`);
+    expect(mail?.text).toContain('/platform/brands');
+
+    // Still waiting on the next runs: not announced again.
+    await run();
+    await run();
+    expect(about(b.slug)).toHaveLength(1);
+  });
+
+  it('says nothing about a brand that is already approved, or verified with no program', async () => {
+    const approved = await brand({ approvalStatus: 'approved', trackingTestPassedAt: new Date() });
+    await program(approved.id);
+    const noProgram = await brand({ trackingTestPassedAt: new Date() });
+    await run();
+    expect(about(approved.slug)).toHaveLength(0);
+    expect(about(noProgram.slug)).toHaveLength(0);
+  });
+
+  it('a send that fails is retried on the next run', async () => {
+    const b = await brand({ trackingTestPassedAt: new Date() });
+    await program(b.id);
+    const { __setMailerForTests } = await import('../mailer.js');
+    __setMailerForTests({
+      send: async () => {
+        throw new Error('smtp down');
+      },
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    expect((await run()).alerted).toBe(0);
+
+    __setMailerForTests({ send: async (_ctx, msg) => void sent.push(msg) });
+    await run();
+    expect(about(b.slug)).toHaveLength(1);
   });
 });

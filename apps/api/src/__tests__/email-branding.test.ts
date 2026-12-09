@@ -28,6 +28,7 @@ const messages = [
   templates.brandRejectedEmail('Brand', 'Reason'),
   templates.platformAdminSigninEmail(url),
   templates.opsBrandNeedsReviewEmail('Brand', 'brand', 'admin@example.test', url),
+  templates.opsBrandReadyForReviewEmail('Brand', 'brand', ['admin@example.test'], url),
   templates.opsBrandDecisionEmail('Brand', 'brand', 'approved', 'ops@example.test', null),
   templates.opsTenantCancellationScheduledEmail('Brand', 'brand', date, null, url),
   templates.opsTenantCancellationResumedEmail('Brand', 'brand'),

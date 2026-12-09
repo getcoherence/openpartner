@@ -47,6 +47,8 @@ import { alpha, theme } from './theme.js';
 import { useIsMobile } from './lib/useMediaQuery.js';
 import { ConfirmPrompt } from './lib/ConfirmAction.js';
 import { useBrand, useConnectPayouts, usePublicBrand } from './lib/useBrand.js';
+import { listingSteps, type BrandOnboardingStatus } from './lib/listing-steps.js';
+import { signOutOfWorkspace } from './lib/sign-out.js';
 import { Dashboard } from './pages/Dashboard.js';
 import { LinksPage } from './pages/Links.js';
 import { CommissionsPage } from './pages/Commissions.js';
@@ -70,7 +72,7 @@ import { AdminTrackingHealth } from './pages/admin/TrackingHealth.js';
 import { AdminJourney } from './pages/admin/Journey.js';
 import { AdminSettings } from './pages/admin/Settings.js';
 import { AdminBilling } from './pages/admin/Billing.js';
-import { SetupWizardGate, SetupWizardPage } from './pages/admin/SetupWizard.js';
+import { SetupWizardGate, SetupWizardPage, useSetupWizard } from './pages/admin/SetupWizard.js';
 import { AdminWhiteLabel } from './pages/admin/WhiteLabel.js';
 import { AdminAdmins } from './pages/admin/Admins.js';
 import { AdminAuditLog } from './pages/admin/AuditLog.js';
@@ -126,7 +128,6 @@ import { CreatorPublicProfilePage } from './pages/creator/CreatorPublicProfile.j
 import { PublicReportPage } from './pages/PublicReport.js';
 import { BookingConfirmPage } from './pages/creator/BookingConfirm.js';
 import { CreatorIndexClaimPage } from './pages/creator/CreatorIndexClaim.js';
-import { clearAttachmentCache } from './pages/creator/conversation-media.js';
 import { FraudReviewPage } from './pages/FraudReview.js';
 import { ResetPasswordPage, TenantResetPasswordPage } from './pages/auth/ResetPassword.js';
 import { AccountPage, TenantAccountPage } from './pages/Account.js';
@@ -298,7 +299,6 @@ function Shell() {
   // origin and never see the tenant's status).
   const { approvalStatus } = usePublicBrand();
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [reviewBannerDismissed, setReviewBannerDismissed] = useState(false);
   const qc = useQueryClient();
   const [whoamiRound, setWhoamiRound] = useState(0);
 
@@ -330,6 +330,7 @@ function Shell() {
   const partnerNetwork = usePartnerNetworkAccess(auth.principal?.role === 'partner');
   // Hosted brands from before signup asked where they're based.
   const brandLocationMissing = useBrandLocationMissing(auth.principal?.role === 'admin');
+  const setupWizard = useSetupWizard(auth.principal?.role === 'admin' && !isViewOnly(auth.principal));
 
   if (auth.loading || brandLoading || partnerNetwork.loading) return <CenteredMessage>Loading…</CenteredMessage>;
   // Two-step sign-in (docs/two-step-sign-in.md): a sign-in waiting for its
@@ -366,7 +367,17 @@ function Shell() {
   // The first-run setup wizard is a page of its own, without the menu: an
   // admin who can edit, on the path the dashboard sends new brands to.
   const canSetUp = auth.principal.role === 'admin' && !isViewOnly(auth.principal);
-  if (canSetUp && shellPath.replace(/\/$/, '') === '/setup') {
+  const onSetup = shellPath.replace(/\/$/, '') === '/setup';
+  // A brand in signup review with a step of its own still open has no other
+  // page: every path leads to the wizard (wizard.required, onboarding.ts).
+  // Nothing renders while that is being read, so no page flashes first; a
+  // failed read shows the portal. A view-only seat can't do the steps, so
+  // it isn't held.
+  if (canSetUp && !onSetup) {
+    if (setupWizard.isPending) return <CenteredMessage>Loading…</CenteredMessage>;
+    if (setupWizard.data?.wizard?.required) return <Navigate to={`${tenantBase}/setup`} replace />;
+  }
+  if (canSetUp && onSetup) {
     return (
       <ViewOnlyProvider principal={auth.principal}>
         <SetupWizardPage />
@@ -389,9 +400,7 @@ function Shell() {
           viewport. Wide content scrolls in its own wrapper. */}
       <main style={{ flex: 1, minWidth: 0, overflowX: 'clip' }}>
         {isMobile && <MobileTopBar onMenu={() => setDrawerOpen(true)} />}
-        {auth.principal.role === 'admin' && approvalStatus === 'pending' && !reviewBannerDismissed && (
-          <PendingReviewBanner isMobile={isMobile} onDismiss={() => setReviewBannerDismissed(true)} />
-        )}
+        {auth.principal.role === 'admin' && approvalStatus === 'pending' && <PendingReviewBanner isMobile={isMobile} />}
         {auth.principal.role === 'admin' && brandLocationMissing && !isViewOnly(auth.principal) && (
           <BrandLocationPrompt isMobile={isMobile} />
         )}
@@ -678,28 +687,7 @@ export function Sidebar({ principal, variant = 'sidebar' }: { principal: Princip
 
       <button
         onClick={async () => {
-          clearApiKey();
-          // Kill BOTH sessions: the workspace session (op_session)
-          // and the platform-identity session (op_platform_session).
-          // The latter outlives workspace logout otherwise — and
-          // since the Workspaces page auto-enters when there's only
-          // one workspace, the user gets silently re-signed-in on the
-          // next navigation.
-          //
-          // /auth/platform-signout is a non-tenant route (mounted
-          // before tenantMiddleware in the API), so it can't go
-          // through api() which auto-prepends the /t/<slug> prefix.
-          // Raw fetch directly at /api/auth/platform-signout.
-          try {
-            await Promise.all([
-              api('/auth/signout', { method: 'POST' }).catch(() => {}),
-              fetch('/api/auth/platform-signout', { method: 'POST', credentials: 'include' }).catch(() => {}),
-            ]);
-          } catch {
-            /* ignore */
-          }
-          // Conversation images are kept in memory; nobody else gets them.
-          clearAttachmentCache();
+          await signOutOfWorkspace();
           nav(`${tenantBase}/login`);
         }}
         style={{
@@ -1697,46 +1685,64 @@ function BrandMark({
 }
 
 /**
- * Slim amber banner shown to a brand admin while their workspace is awaiting
- * platform-ops approval. They can build out the program, but partner links
- * won't redirect and they can't invite partners until an operator approves.
+ * Slim banner shown to a brand admin while their workspace is in signup
+ * review. It names the next numbered step to getting listed
+ * (lib/listing-steps.ts) and links to it; once only our approval is left it
+ * says so. It can't be dismissed: it goes when the brand is approved.
  * Only for approvalStatus === 'pending' (see Shell); never for partners.
  */
-function PendingReviewBanner({ isMobile, onDismiss }: { isMobile: boolean; onDismiss: () => void }) {
+function PendingReviewBanner({ isMobile }: { isMobile: boolean }) {
+  const tenantBase = useTenantBase();
+  const { whiteLabel } = useBrand();
+  // Shared with the dashboard's card (same key), so both name the same step.
+  const { data } = useQuery({
+    queryKey: ['admin-onboarding-status'],
+    queryFn: () => api<BrandOnboardingStatus>('/admin/onboarding-status'),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const listing = data ? listingSteps(data, { whiteLabel, tenantBase }) : null;
+  const next = listing?.next ?? null;
+  // Nothing left for the brand to do: the wait is ours, so it reads calmer.
+  const waiting = !!listing && !next;
+  const tone = waiting ? theme.info : theme.warn;
   return (
     <div style={{ maxWidth: 1280, margin: '0 auto', padding: isMobile ? '16px 16px 0' : '24px 40px 0' }}>
       <div
+        role="status"
         style={{
           display: 'flex',
-          alignItems: 'flex-start',
+          alignItems: 'center',
           gap: 12,
-          background: theme.warnSoft,
-          border: `1px solid ${alpha(theme.warn, 0.333)}`,
+          background: waiting ? theme.infoSoft : theme.warnSoft,
+          border: `1px solid ${alpha(tone, 0.333)}`,
           borderRadius: theme.radiusMd,
           padding: '12px 14px',
         }}
       >
-        <AlertTriangle size={18} style={{ color: theme.warn, flexShrink: 0, marginTop: 1 }} />
+        <AlertTriangle size={18} style={{ color: tone, flexShrink: 0 }} />
         <div style={{ flex: 1, minWidth: 0, fontSize: 13, lineHeight: 1.5, color: theme.text }}>
-          <strong style={{ color: theme.warn }}>Your brand is under review.</strong>{' '}
-          You can set up your program now, but partner links won&rsquo;t redirect, your marketplace listing
-          stays hidden, and you can&rsquo;t invite partners until an OpenPartner operator approves your account.
+          {listing && next ? (
+            <>
+              <strong style={{ color: tone }}>{listing.title}.</strong>{' '}
+              Step {next.number} of {listing.steps.length}:{' '}
+              {next.href ? (
+                <Link to={next.href} style={{ color: theme.text, fontWeight: 500 }}>
+                  {next.label}
+                </Link>
+              ) : (
+                next.label
+              )}
+            </>
+          ) : listing ? (
+            <>
+              <strong style={{ color: tone }}>In review.</strong> Your steps are done. We&rsquo;ll email you when
+              your brand is approved.
+            </>
+          ) : (
+            <strong style={{ color: tone }}>Your brand is in review.</strong>
+          )}
         </div>
-        <button
-          onClick={onDismiss}
-          aria-label="Dismiss"
-          style={{
-            background: 'transparent',
-            border: 'none',
-            color: theme.textMuted,
-            cursor: 'pointer',
-            padding: 2,
-            display: 'inline-flex',
-            flexShrink: 0,
-          }}
-        >
-          <X size={16} />
-        </button>
       </div>
     </div>
   );
