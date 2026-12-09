@@ -1,10 +1,21 @@
 # Setup wizard: first-run setup for new hosted brands
 
-A new hosted brand is walked through the essentials on first sign-in instead of meeting the dashboard checklist cold: program, commission, tracking, marketplace, plan, then a recap. Self-hosted single-tenant installs don't get it; their first run is `/install`.
+A new hosted brand is walked through the essentials on first sign-in instead of meeting the dashboard checklist cold: program, commission, marketplace, plan, tracking, then a recap. Self-hosted single-tenant installs don't get it; their first run is `/install`.
 
 - **Switch:** ops console → Brands → "Setup wizard" (`PlatformSetting` key `setupWizard`, off by default). The same panel edits the hint line under the commission value; blank hides it. The hints are a starting point, not audited benchmark data.
 - **Who sees it:** a multi-tenant brand with no program yet, or one that already started the wizard (`setupWizardStatus` in `apps/api/src/routes/onboarding.ts`). A brand that set itself up before the switch has programs and no start stamp, so it never does. Admins only; a view-only seat gets the dashboard.
 - **Where:** `/t/<slug>/setup`, a page without the menu (`apps/portal/src/pages/admin/SetupWizard.tsx`). The dashboard sends an eligible brand there; "Finish later" on every step goes back to the dashboard, whose Getting started card then shows "Continue setup".
+
+## A brand in review is held in the wizard
+
+A hosted brand whose signup is still in review, and that doesn't yet have a program and verified tracking, has no other page: every admin path opens the wizard (`wizard.required` from `GET /admin/onboarding-status`, `setupWizardRequired` in `apps/api/src/routes/onboarding.ts`; the redirect is in the portal's `Shell`). This is regardless of the switch above, of "Finish later" and of a wizard finished earlier.
+
+- There is no "Finish later" while held, only "Sign out", and the tracking step's Continue stays off until tracking is verified.
+- Tracking is the last step because it is what we approve a brand on. It offers all three ways a test click is linked to a customer: the script, a Stripe checkout (the Stripe connection from Integrations) and a server call (the API keys from Integrations).
+- Once tracking passes, the hold lifts. The brand sees the recap, then the dashboard, with an "In review" notice that can't be dismissed until an operator approves it.
+- When the hold lifts, platform ops gets one "finished setup: waiting on approval" email for the brand, at `PLATFORM_OPS_EMAIL` (`brand-ready-for-review.ts`, the `brand-ready-for-review-alert` job, every 5 minutes). Its first run announces every brand already waiting.
+- An approved brand is never held. "Approve anyway" in the ops console is the way out for a brand that can't verify yet.
+- A view-only seat can't do the steps, so it isn't held. The hold is the portal's; the API is unchanged, so API keys keep working.
 
 ## What each step writes
 
@@ -14,9 +25,9 @@ Every step uses the routes the rest of the portal uses, so the Getting started c
 |---|---|
 | Program | `POST /programs` with a 20% recurring rule and `shareOnNetwork: false` (`PATCH` on a later visit) |
 | Commission | `PATCH /programs/:id`: one `every` rule, `attributionWindowDays`, `recruiterCommissionPercent` (on at 10% the first time, switchable off), `recruiterCommissionMonths: null` |
-| Tracking | nothing required. "Send to a developer" is `POST /admin/tracking-health/send-to-developer`; "Send a test click" is the Tracking health one |
 | Marketplace | `PATCH /programs/:id` `shareOnNetwork` + `marketplaceDescription`, or `shareOnNetwork: false` and the checklist's `networkListingSkipped`. Only for a brand on the Network that isn't white-label |
 | Plan | `POST /billing/plan`, then for Flex `POST /billing/checkout` |
+| Tracking | nothing of its own. "Send to a developer" is `POST /admin/tracking-health/send-to-developer`; "Send a test click" is the Tracking health one; the Stripe and API key panels are the Integrations page's. Required only for a brand held in the wizard |
 
 Progress is the Config key `onboarding` (`wizardStartedAt`, `wizardStep`, `wizardExitedAt`, `wizardCompletedAt`), set with `POST /config/onboarding`. The start stamp is written before the program is created: it, not "has no program", keeps the wizard open afterwards. A program whose rules were built on the Programs page keeps them; the commission step then only sets the window and the recruiter share.
 
@@ -29,7 +40,7 @@ Two-tier commission defaults on **in the wizard only**. A program created on the
 ## The plan step and billing
 
 - **Revshare** saves the plan and continues. No card. As before, a brand needs a subscription before its first partner joins, and is asked then.
-- **Flex** goes to Stripe Checkout and returns to the recap (`?checkout=success`), which waits for the webhook. A cancelled Checkout (`?checkout=cancelled`) returns to the plan step with Flex kept; the brand can retry or switch.
+- **Flex** goes to Stripe Checkout and returns to the wizard (`?checkout=success`) at the step after the plan; the recap waits for the webhook. A cancelled Checkout (`?checkout=cancelled`) returns to the plan step with Flex kept; the brand can retry or switch.
 - **A plan can be changed until a subscription exists** (`POST /billing/plan`); after that, through the Stripe Customer Portal as before.
 - **Pay by invoice** (India by default): the plan and GSTIN are saved, and the brand starts the plan from Billing. An invoice subscription bills the moment it is created, so the wizard doesn't start one.
 - **India paying by card:** the GSTIN is asked on the plan step, before Checkout.

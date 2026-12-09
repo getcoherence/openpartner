@@ -265,6 +265,16 @@ const JOBS: ScheduledJob[] = [
     },
   },
   {
+    name: 'brand-ready-for-review-alert',
+    cronExpr: '*/5 * * * *',
+    description:
+      'Hosted multi-tenant: email platform ops once when a brand in review has a program and verified tracking, so it is waiting on approval (every 5 minutes)',
+    handler: async () => {
+      const { alertOpsToBrandsReadyForReview } = await import('./brand-ready-for-review.js');
+      return alertOpsToBrandsReadyForReview();
+    },
+  },
+  {
     name: 'network-creator-review-alert',
     cronExpr: '5,20,35,50 * * * *',
     description:

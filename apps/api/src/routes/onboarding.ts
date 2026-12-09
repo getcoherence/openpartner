@@ -67,6 +67,9 @@ interface BrandOnboardingStatus {
 export interface SetupWizardStatus {
   available: boolean;
   redirect: boolean;
+  /** The brand may open nothing else: it is in signup review and still has
+   *  a step of its own to do (setupWizardRequired). */
+  required: boolean;
   completedAt: string | null;
   exitedAt: string | null;
   /** The furthest step saved; the wizard resumes after it. */
@@ -93,18 +96,38 @@ export function setupWizardStatus(input: {
   completedAt: string | null;
   exitedAt: string | null;
   step: number;
+  /** setupWizardRequired. Overrides the switch, "Finish later" and a
+   *  finished wizard: the steps it stands for are still open. */
+  required?: boolean;
 }): SetupWizardStatus {
+  const required = input.multiTenant && input.required === true;
   const eligible = input.multiTenant && input.enabled && (input.campaignCount === 0 || !!input.startedAt);
-  const available = eligible && !input.completedAt;
+  const available = required || (eligible && !input.completedAt);
   return {
     available,
-    redirect: available && !input.exitedAt,
+    redirect: required || (available && !input.exitedAt),
+    required,
     completedAt: input.completedAt,
     exitedAt: input.exitedAt,
     step: input.step,
     programId: input.firstProgramId,
     hints: input.hints,
   };
+}
+
+/**
+ * A hosted brand in signup review is held in the wizard until the steps that
+ * are its own are done: a program, and verified tracking (the wizard's last
+ * step, tracking-verification.ts). We approve after that, so until then no
+ * other page helps it. An approved brand is never held, which is also the
+ * way out for one that can't verify yet: an operator's "Approve anyway".
+ */
+export function setupWizardRequired(input: {
+  approvalStatus: 'pending' | 'approved' | 'rejected';
+  campaignCount: number;
+  trackingInstalled: boolean;
+}): boolean {
+  return input.approvalStatus === 'pending' && !(input.campaignCount > 0 && input.trackingInstalled);
 }
 
 onboardingRouter.get('/admin/onboarding-status', requireAuth, requireAdmin, async (req, res) => {
@@ -217,6 +240,7 @@ onboardingRouter.get('/admin/onboarding-status', requireAuth, requireAdmin, asyn
     completedAt: onboarding.wizardCompletedAt,
     exitedAt: onboarding.wizardExitedAt,
     step: onboarding.wizardStep,
+    required: setupWizardRequired({ approvalStatus, campaignCount, trackingInstalled }),
   });
 
   const out: BrandOnboardingStatus = {

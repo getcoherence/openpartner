@@ -22,6 +22,7 @@ import { TenantLink } from '../tenant-link.js';
 import { alpha, theme } from '../theme.js';
 import { useBrand, useConnectPayouts, useDefaultCurrency } from '../lib/useBrand.js';
 import { EditOnly } from '../lib/viewOnly.js';
+import { listingSteps, type BrandOnboardingStatus } from '../lib/listing-steps.js';
 import {
   Avatar,
   Button,
@@ -709,27 +710,6 @@ function MiniStat({ label, value }: { label: string; value: string }) {
   );
 }
 
-interface BrandOnboardingStatus {
-  brandInfoComplete: boolean;
-  campaignCount: number;
-  networkConnected: boolean;
-  offeringPublishedCount: number;
-  /** "Not now" to the Network listing. Absent on an older API, which
-   *  doesn't know the setting (the control stays hidden). */
-  networkListingSkipped?: boolean;
-  partnerCount: number;
-  pendingPartnershipRequests: number;
-  billingReady: boolean;
-  trialEndsAt: string | null;
-  trialDaysRemaining: number | null;
-  /** Absent on an older API — treated as not-yet-known (step hidden). */
-  trackingInstalled?: boolean;
-  approvalStatus?: 'pending' | 'approved' | 'rejected';
-  complete: boolean;
-  /** The first-run setup wizard; absent on an older API. */
-  wizard?: { available: boolean };
-}
-
 /** Shown above the dashboard when creators have applied via the Network
  *  but the brand hasn't subscribed yet — they can't approve until they
  *  do (trial-gate enforces). Stays present even after the Getting
@@ -821,6 +801,55 @@ function BrandOnboarding() {
       ),
     };
   };
+  // A brand in signup review gets numbered steps to its listing in place
+  // of the loose checklist: what is theirs to do, then our approval.
+  const listing = listingSteps(data, { whiteLabel, tenantBase });
+  if (listing) {
+    const marketplaceDone = data.networkConnected && data.offeringPublishedCount > 0;
+    const rest: OnboardingStep[] = [
+      {
+        done: data.brandInfoComplete,
+        label: 'Set your brand name and support email',
+        href: `${tenantBase}/admin/settings`,
+      },
+      buildBillingStep(data, `${tenantBase}/admin/billing`, programName),
+    ].filter((s) => !s.done);
+    return (
+      <Card style={{ marginBottom: 18 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 14 }}>
+          <div style={{ fontSize: 15, fontWeight: 500 }}>{listing.title}</div>
+          {data.wizard?.available && (
+            <Link to={`${tenantBase}/setup`} style={{ textDecoration: 'none' }}>
+              <Button size="sm">Continue setup</Button>
+            </Link>
+          )}
+        </div>
+        <ErrorBanner error={skipNetwork.error} />
+        <ol style={{ display: 'flex', flexDirection: 'column', gap: 8, listStyle: 'none', margin: 0, padding: 0 }}>
+          {listing.steps.map((s) => (
+            <li key={s.key}>
+              <BrandStep
+                done={s.done}
+                label={`Step ${s.number}: ${s.label}`}
+                hint={s.hint}
+                href={s.href}
+                tone={listing.next?.key === s.key ? 'warning' : 'default'}
+                {...(s.key === 'marketplace' ? networkStep(marketplaceDone) : {})}
+              />
+            </li>
+          ))}
+        </ol>
+        {rest.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 14 }}>
+            <div style={{ fontSize: 12, color: theme.textDim }}>Also</div>
+            {rest.map((it, i) => (
+              <BrandStep key={i} {...it} />
+            ))}
+          </div>
+        )}
+      </Card>
+    );
+  }
   const items: OnboardingStep[] = [
     { done: true, label: 'Brand account created', href: null as string | null },
     {

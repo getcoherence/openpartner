@@ -241,7 +241,7 @@ function rewardsSummary(conn: NonNullable<StripeAppStatus['connection']>): strin
  * ?stripe_app_grant=… (encrypted code + state) or ?stripe_app_error=…;
  * the grant is POSTed under this admin's session and stripped from the URL.
  */
-function StripeAppCard() {
+export function StripeAppCard() {
   const qc = useQueryClient();
   const status = useQuery({
     queryKey: ['stripe-app'],
@@ -681,7 +681,7 @@ function WhyCard() {
   );
 }
 
-function KeysPanel() {
+export function KeysPanel() {
   const qc = useQueryClient();
   const list = useQuery({
     queryKey: ['integration-keys'],
