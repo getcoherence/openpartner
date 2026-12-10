@@ -41,6 +41,8 @@ export interface PartnerStripeReadiness {
   /** The Stripe account this connected account belongs to, when that is a
    *  brand's own (brand-stripe.ts). Absent = the instance's account. */
   sourceAccountId?: string;
+  /** Accounts this partner had before, oldest first (routes/connect.ts). */
+  retiredAccountIds?: string[];
   /** The country the partner gave when onboarding under a brand's
    *  account. */
   country?: string;
@@ -61,18 +63,6 @@ export function connectAccountReady(partner: Pick<PartnerRow, 'stripeConnectAcco
   const readiness = (partner.metadata as { stripe?: PartnerStripeReadiness } | null)?.stripe;
   if (readiness?.payoutsEnabled !== true) return false;
   return readiness.accountId === undefined || readiness.accountId === partner.stripeConnectAccountId;
-}
-
-/** Whether the partner's connected account belongs to `sourceAccountId`
- *  (a brand's own Stripe account). An account onboarded under any other
- *  account can't be paid from this one. */
-export function connectAccountUnder(
-  partner: Pick<PartnerRow, 'stripeConnectAccountId' | 'metadata'>,
-  sourceAccountId: string,
-): boolean {
-  if (!partner.stripeConnectAccountId) return false;
-  const readiness = (partner.metadata as { stripe?: PartnerStripeReadiness } | null)?.stripe;
-  return readiness?.accountId === partner.stripeConnectAccountId && readiness.sourceAccountId === sourceAccountId;
 }
 
 /**

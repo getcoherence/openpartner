@@ -353,16 +353,16 @@ Portal: `pages/admin/BrandStripeCard.tsx`, the country picker in
 | Section | Built | Not built |
 |---|---|---|
 | 1 Payer identity | `Payout.metadata.payer` frozen on the intent; every executor and recovery call resolves its client from it; held, never a fallback; the platform's own account and an account already backing another brand are refused | |
-| 2 Connection | Table, key sealed to tenant and row, rotation for the same account, another account refused while payouts are open, disconnect keeps the row, key version guards a stale worker | |
+| 2 Connection | Table, key sealed to tenant and row, rotation for the same account, another account or a disconnect refused while payouts are open or a recovery decision still has Stripe to check, disconnect keeps the row, key version guards a stale worker. A key for the install's own account is refused, and nothing connects when that account can't be read | Setup proves the key can read; Account Links and Transfers write are first proven by use |
 | 3 Errors | 401 and 403 are never "no transfer exists" (on every rail); the connection goes `invalid` and its payouts are held; a new key for the same account resumes under the same idempotency key | Email to the brand's admins. The card shows it; nothing is mailed |
 | 4 Callers | Executor, operator recovery, partner Connect routes | |
-| 5 Rail transitions | Connecting refused while funding is authorized or in motion; funding setup refused while connected; the planner skips commissions with a live funding allocation | |
-| 6 Webhooks | Two endpoints per connection, tenant from the URL only, object re-read from Stripe before anything is applied, daily re-read of 90 days of payouts | A pinned API version on the endpoints. Event-id dedupe (applying is idempotent instead). Delivery to a public URL has not been observed |
+| 5 Rail transitions | Connecting refused while funding is authorized or in motion (finished funding history does not block); funding setup refused while connected, under the same tenant lock so the two can't both be recorded; on every rail the planner skips commissions with a live funding allocation | |
+| 6 Webhooks | Two endpoints per connection, tenant from the URL only, object re-read from Stripe before anything is applied, daily re-read of every payout in the last 90 days; endpoints registered for a connection that then fails to save are removed | A pinned API version on the endpoints. Event-id dedupe (applying is idempotent instead). Delivery to a public URL has not been observed |
 | 7 Reversals | Shipped separately (the direct-rail fix): reversed amount on the payout, clawbacks capped by what the partner holds | Compensating adjustments, by design (docs/refund-clawback-netting.md) |
-| 8 Readiness | Tied to the account and to the Stripe account it lives under; an account from before the brand connected is replaced and its id kept | A re-read of the account before a partner's first payout |
-| 9 Countries | Country asked first and checked; US brands reach US, GB, DE, CA; a partner with no account under the brand's Stripe is paid manually on `auto` and reported as not connected when Stripe is forced | The compliance-hold listing still resolves the rail per tenant |
+| 8 Readiness | Tied to the account and to the Stripe account it lives under; an account from before the brand connected is replaced and its id kept. The account is read from Stripe before a payout's first transfer and when the partner opens their Stripe page, and what Stripe says is stored, so readiness does not depend on events arriving | |
+| 9 Countries | Country asked first and checked, then replaced by the country Stripe reports for the account; US brands reach US, GB, DE, CA; one rule (`partnerOnBrandRail`) decides for the planner and for what the partner is told: no payable account under the brand's Stripe means manual on `auto`, not connected when Stripe is forced | The compliance-hold listing still resolves the rail per tenant |
 | 10 Balance | Payouts start only after the admin confirms funds are held back; available against planned, per currency, on the card | The same view on the Payouts page. A short-balance email |
-| 11 Routes, switch | All of it. A privileged admin API key may call the routes, like the PayPal ones | |
+| 11 Routes, switch | All of it. A privileged admin API key may call the routes, like the PayPal ones. Switch off: nothing new connects and no first transfer is sent; payouts Stripe may already have seen are still reconciled, and a refused key can still be replaced for the same account | |
 | Portability | The payer is on every exported payout. An imported open payout whose payer is a brand account is held on the new install, never sent with that install's own key | The connection's own account id and dates in the export. An explicit quarantine state |
 | Security | Tenant-bound sealing, sanitized errors, no route takes an amount or destination | The monthly cap and run emails |
 
@@ -380,6 +380,22 @@ Portal: `pages/admin/BrandStripeCard.tsx`, the country picker in
   answer 403 for that account, which was read as the brand's key being
   refused and would have held every payout the brand had. Only a refusal of
   the key itself does that now.
+
+A second review (Codex) of the built code found fourteen defects, fixed
+with tests: the platform-account check failing open, disconnect while a
+recovery re-check was outstanding, held payouts crowding the executor's
+queue, funding setup racing a connection, a first transfer going out after
+the switch was turned off, the daily re-read stopping at 500 payouts,
+readiness that only an event could set, key text reaching a payout's stored
+error, funding history blocking a connection forever, and an idempotency
+key that would replay a deleted account.
+
+Still open from that review, all older than this feature: the direct
+executor's replay of an ambiguous POST relies on a local clock against
+Stripe's 24-hour key retention (it keeps a one-hour margin); a 403 that is
+not about the key is treated as "unknown" and ends with an operator, not an
+automatic release; and a connection saved in a request that then fails to
+commit can leave its two webhook endpoints registered in Stripe.
 
 Not run: a webhook delivery (the sandbox can't reach a local install), live
 mode, and a brand outside the US.

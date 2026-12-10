@@ -32,6 +32,7 @@ import {
   brandStripeReaches,
   isAccountGone,
   noteStripeFailure,
+  recordAccountRead,
   onboardingBrandStripe,
 } from '../brand-stripe.js';
 import type { BrandStripeConnectionRow } from '@openpartner/db';
@@ -173,13 +174,19 @@ connectRouter.post(
       };
       // Changing settings after a rolled-back attempt must not reuse a key
       // with different Stripe parameters. Identical retries still deduplicate.
+      const generation =
+        ((readinessOf(partner) as { retiredAccountIds?: string[] } | undefined)?.retiredAccountIds?.length ?? 0) +
+        (previousAccountId ? 1 : 0);
       const fingerprint = createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 24);
       let account: Stripe.Account;
       try {
         account = await stripe.accounts.create(params, {
           // If account-link creation fails, the request's DB transaction rolls
           // back. Reuse the Stripe account when the partner retries that request.
-          idempotencyKey: `connect-account:${tenantId}:${partner.id}:${fingerprint}`,
+          // A replaced account moves the key on. Stripe replays the saved
+          // response for a repeated key, which would hand back the account
+          // that was just found deleted.
+          idempotencyKey: `connect-account:${tenantId}:${partner.id}:${fingerprint}${generation ? `:g${generation}` : ''}`,
         });
       } catch (err) {
         // Stripe refusing the account (a country it can't onboard, or no
@@ -325,7 +332,9 @@ connectRouter.get(
       account = await stripe.accounts.retrieve(partner.stripeConnectAccountId!);
     } catch (err) {
       if (brand && isAccountGone(err)) {
-        // Deleted, or access revoked: the partner connects again.
+        // Deleted, or access revoked: the partner connects again, and
+        // nothing more is sent to the old account.
+        await recordAccountRead(db, tenantId, partner.stripeConnectAccountId!, null);
         return res.json({ connected: false, accountMode: 'standard', countryRequired: true, countries: brandStripeCountries(brand.country) });
       }
       await noteStripeFailure(stripe, err);
@@ -335,6 +344,9 @@ connectRouter.get(
     // Stripe doesn't contact a Custom account's holder when it needs more
     // details, so the portal asks before payouts pause. /connect/start's
     // onboarding link collects what's due.
+    // Under a brand's own Stripe this read is also how the partner becomes
+    // ready: that account's events may never reach this install.
+    if (brand) await recordAccountRead(db, tenantId, account.id, account);
     const requirements = account.requirements;
     const requirementsDue = !!(requirements?.currently_due?.length || requirements?.past_due?.length);
     res.json({

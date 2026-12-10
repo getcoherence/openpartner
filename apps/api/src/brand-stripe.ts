@@ -27,6 +27,7 @@ import { ulid } from 'ulid';
 import {
   TABLES,
   type BrandStripeConnectionRow,
+  type PartnerRow,
   type PayoutRow,
   type PlatformSettingRow,
 } from '@openpartner/db';
@@ -100,6 +101,7 @@ export type PayerHeldReason =
   | 'brand_stripe_disconnected'
   | 'brand_stripe_invalid'
   | 'brand_stripe_account_changed'
+  | 'brand_stripe_switched_off'
   | 'brand_stripe_key_unreadable';
 
 export class PayerHeldError extends Error {
@@ -202,6 +204,11 @@ export async function stripeForPayout(
     throw new PayerHeldError('brand_stripe_account_changed', payout.id);
   }
   if (conn.status === 'invalid') throw new PayerHeldError('brand_stripe_invalid', payout.id);
+  // With the ops switch off nothing NEW is sent. A payout Stripe may
+  // already have seen still gets its client: it has to be reconciled.
+  if ((payout.metadata as { transferState?: string } | null)?.transferState === 'intent' && !(await brandStripeOffered())) {
+    throw new PayerHeldError('brand_stripe_switched_off', payout.id);
+  }
   try {
     return { stripe: brandStripeClient(conn), connection: conn };
   } catch (err) {
@@ -232,6 +239,63 @@ export function isCredentialError(err: unknown): boolean {
  *  account: deleted, or the partner revoked access. */
 export function isAccountGone(err: unknown): boolean {
   return (err as { code?: string })?.code === 'account_invalid';
+}
+
+/** Text with anything shaped like a Stripe key or signing secret cut out,
+ *  including the masked form Stripe echoes back (rk_test_****abcd). */
+export function redactStripeSecrets(text: string): string {
+  return text.replace(/(sk|rk|pk|whsec)_(live|test)?_?[A-Za-z0-9*]{4,}/g, '$1_…');
+}
+
+/**
+ * Store what Stripe itself just said about a partner's connected account.
+ * An authenticated read is at least as fresh as any event, so it is
+ * stamped as one and older events can't undo it. This is what makes a
+ * partner ready when the brand's Stripe isn't delivering events here.
+ * `null` means Stripe says the account is gone.
+ */
+export async function recordAccountRead(
+  db: Knex,
+  tenantId: string,
+  accountId: string,
+  account: Pick<Stripe.Account, 'charges_enabled' | 'payouts_enabled' | 'details_submitted' | 'country'> | null,
+): Promise<void> {
+  const patch = account
+    ? {
+        chargesEnabled: account.charges_enabled,
+        payoutsEnabled: account.payouts_enabled,
+        detailsSubmitted: account.details_submitted,
+        ...(account.country ? { country: account.country } : {}),
+      }
+    : { payoutsEnabled: false };
+  await db(TABLES.Partner)
+    .where({ tenantId, stripeConnectAccountId: accountId })
+    .whereRaw(`("metadata"->'stripe'->>'accountId') = ?`, [accountId])
+    .update({
+      metadata: db.raw(`jsonb_set("metadata", '{stripe}', ("metadata"->'stripe') || ?::jsonb, true)`, [
+        JSON.stringify({ ...patch, eventCreated: Math.floor(Date.now() / 1000), updatedAt: new Date().toISOString() }),
+      ]),
+      updatedAt: new Date(),
+    });
+}
+
+/**
+ * The partner as this brand's Stripe rail sees them: with no connected
+ * account unless it was onboarded under the brand's Stripe account, in a
+ * country that account can pay. One rule for the planner and for what the
+ * partner is told. No brand rail: the partner unchanged.
+ */
+export function partnerOnBrandRail<P extends Pick<PartnerRow, 'stripeConnectAccountId' | 'metadata'>>(
+  partner: P,
+  brand: Pick<BrandStripeConnectionRow, 'stripeAccountId' | 'country'> | null,
+): P {
+  if (!brand || !partner.stripeConnectAccountId) return partner;
+  const readiness = (partner.metadata as { stripe?: { accountId?: string; sourceAccountId?: string; country?: string } } | null)?.stripe;
+  const payable =
+    readiness?.accountId === partner.stripeConnectAccountId &&
+    readiness.sourceAccountId === brand.stripeAccountId &&
+    brandStripeReaches(brand.country, readiness.country);
+  return payable ? partner : { ...partner, stripeConnectAccountId: null };
 }
 
 /** A Stripe error as something safe to store and show: no key material, no
@@ -402,17 +466,32 @@ export async function brandStripeView(db: Knex, tenantId: string): Promise<Brand
   };
 }
 
+type PlatformAccountLookup = () => Promise<string | null>;
+/** The install's own Stripe account id; null only when the install has no
+ *  Stripe key at all. */
+const defaultPlatformLookup: PlatformAccountLookup = async () =>
+  platformStripe ? (await platformStripe.accounts.retrieveCurrent()).id : null;
+let platformLookup = defaultPlatformLookup;
 let platformAccountId: Promise<string | null> | null = null;
-async function ownPlatformAccountId(): Promise<string | null> {
-  if (!platformStripe) return null;
-  platformAccountId ??= platformStripe.accounts
-    .retrieveCurrent()
-    .then((a) => a.id)
-    .catch(() => {
-      platformAccountId = null;
-      return null;
-    });
-  return platformAccountId;
+
+/**
+ * Refuse a key for the install's own Stripe account. Fails CLOSED: when
+ * the install has a Stripe key and its account can't be read right now,
+ * nothing is connected, because a key for that account would then make
+ * "brand" payouts out of OpenPartner's own balance.
+ */
+async function assertNotPlatformAccount(accountId: string): Promise<void> {
+  let own: string | null;
+  try {
+    platformAccountId ??= platformLookup();
+    own = await platformAccountId;
+  } catch {
+    platformAccountId = null;
+    throw new BrandStripeError('stripe_unreachable', 'Stripe could not be reached. Try again in a moment.');
+  }
+  if (own && own === accountId) {
+    throw new BrandStripeError('platform_account_refused', 'That key belongs to OpenPartner’s own Stripe account.');
+  }
 }
 
 /** Test seam: forget the cached platform account id. */
@@ -421,22 +500,52 @@ export function __resetBrandStripeForTests(): void {
   clients.clear();
 }
 
+/** Test seam: how the install's own Stripe account id is read. */
+export function __setPlatformAccountLookupForTests(lookup: PlatformAccountLookup | null): void {
+  platformLookup = lookup ?? defaultPlatformLookup;
+  platformAccountId = null;
+}
+
 /** The hosted funded rail and this one must never both hold a tenant's
  *  commissions. Anything of the funded rail still in motion blocks a
  *  connection (docs/brand-stripe-payouts.md §5). */
 async function fundingInMotion(db: Knex, tenantId: string): Promise<boolean> {
   const auth = await db(TABLES.HostedFundingAuthorization).where({ tenantId }).whereNull('revokedAt').first('id');
   if (auth) return true;
+  // States from the hosted-funding migration. `transferred` is a finished
+  // payout and `settled_with_residual` a closed batch (its own open-batch
+  // index treats it so): history, which must not block a brand forever.
   const allocation = await db(TABLES.HostedFundingAllocation)
     .where({ tenantId })
-    .whereNotIn('state', ['released', 'canceled', 'paid'])
+    .whereIn('state', ['reserved', 'transfer_pending', 'recovery_required'])
     .first('id');
   if (allocation) return true;
   const batch = await db(TABLES.HostedFundingBatch)
     .where({ tenantId })
-    .whereNotIn('status', ['settled', 'released'])
+    .whereNotIn('status', ['settled', 'settled_with_residual', 'released'])
     .first('id');
-  return !!batch;
+  if (batch) return true;
+  const transfer = await db(TABLES.HostedFundingTransfer)
+    .where({ tenantId })
+    .whereIn('state', ['pending', 'posted', 'reconcile_required'])
+    .first('id');
+  return !!transfer;
+}
+
+/**
+ * Recovery work that still needs this account's key: a request not yet
+ * applied, or one applied whose follow-up look at Stripe (for a transfer
+ * that lands late) hasn't finished. Without the key that look can't
+ * happen, and a late transfer would pay commissions already released.
+ */
+async function recoveryOutstanding(db: Knex, tenantId: string): Promise<boolean> {
+  const row = await db(TABLES.OperatorRecoveryRequest)
+    .where({ tenantId, rail: 'direct_connect' })
+    .where((qb) => {
+      void qb.where({ status: 'pending' }).orWhereNotNull('recheckDueAt');
+    })
+    .first('id');
+  return !!row;
 }
 
 async function verifyKey(client: Stripe): Promise<{ id: string; country: string | null; currency: string | null }> {
@@ -479,12 +588,14 @@ async function registerEndpoints(
   if (!accountUrl || !connectUrl) {
     return { webhookError: 'This deployment has no public https address, so Stripe events are not delivered.' };
   }
+  let created: string | null = null;
   try {
     const account = await client.webhookEndpoints.create({
       url: accountUrl,
       enabled_events: ACCOUNT_EVENTS,
       description: 'OpenPartner: partner payouts',
     });
+    created = account.id;
     const connect = await client.webhookEndpoints.create({
       url: connectUrl,
       enabled_events: CONNECT_EVENTS,
@@ -499,7 +610,16 @@ async function registerEndpoints(
       webhookError: null,
     };
   } catch (err) {
+    // Never leave the first endpoint behind with nothing recording it.
+    if (created) await client.webhookEndpoints.del(created).catch(() => undefined);
     return { webhookError: sanitizeStripeError(err) };
+  }
+}
+
+/** Remove endpoints registered for a write that then failed. */
+async function discardEndpoints(client: Stripe, endpoints: Partial<BrandStripeConnectionRow>): Promise<void> {
+  for (const id of [endpoints.accountEndpointId, endpoints.connectEndpointId]) {
+    if (id) await client.webhookEndpoints.del(id).catch(() => undefined);
   }
 }
 
@@ -541,7 +661,12 @@ export async function connectBrandStripe(
   tenantId: string,
   input: { key: string; adminId?: string | null },
 ): Promise<BrandStripeView> {
-  if (!(await brandStripeOffered(platformDb))) throw new BrandStripeError('not_offered', 'Pay with Stripe is not available.');
+  // With the switch off nothing new is connected, but a brand already
+  // connected can still replace a refused key for the SAME account:
+  // payouts Stripe may have seen have to be reconciled either way.
+  const offered = await brandStripeOffered(platformDb);
+  const current = offered ? null : await onboardingBrandStripe(db, tenantId);
+  if (!offered && !current) throw new BrandStripeError('not_offered', 'Pay with Stripe is not available.');
   const key = input.key.trim();
   if (/^sk_/.test(key)) {
     throw new BrandStripeError('full_key_refused', 'That is a full secret key. Create a restricted key with only the permissions listed.');
@@ -566,9 +691,7 @@ export async function connectBrandStripe(
   const client = clientFactory(key, { ...(existing ?? probe), livemode } as BrandStripeConnectionRow);
   const account = await verifyKey(client);
 
-  if (account.id === (await ownPlatformAccountId())) {
-    throw new BrandStripeError('platform_account_refused', 'That key belongs to OpenPartner’s own Stripe account.');
-  }
+  await assertNotPlatformAccount(account.id);
   const taken = await platformDb<BrandStripeConnectionRow>(TABLES.BrandStripeConnection)
     .where({ stripeAccountId: account.id, livemode })
     .whereNot({ status: 'disconnected' })
@@ -577,7 +700,12 @@ export async function connectBrandStripe(
   if (taken) throw new BrandStripeError('account_in_use', 'That Stripe account is already connected to another brand.');
 
   const sameAccount = !!existing && existing.stripeAccountId === account.id && existing.livemode === livemode;
-  if (existing && !sameAccount && (await openBrandPayouts(db, tenantId)) > 0) {
+  if (!offered && !sameAccount) throw new BrandStripeError('not_offered', 'Pay with Stripe is not available.');
+  if (
+    existing &&
+    !sameAccount &&
+    ((await openBrandPayouts(db, tenantId)) > 0 || (await recoveryOutstanding(db, tenantId)))
+  ) {
     throw new BrandStripeError(
       'different_account',
       'Payouts sent from the current Stripe account are still in progress. Enter a new key for the same account, or wait until they finish.',
@@ -602,9 +730,16 @@ export async function connectBrandStripe(
 
   if (!existing) {
     const endpoints = await registerEndpoints(client, probe);
-    await db(TABLES.BrandStripeConnection).insert({
-      id, tenantId, ...base, ...endpoints, keyVersion: 1, connectedByAdminId: input.adminId ?? null, connectedAt: now,
-    });
+    try {
+      await db(TABLES.BrandStripeConnection).insert({
+        id, tenantId, ...base, ...endpoints, keyVersion: 1, connectedByAdminId: input.adminId ?? null, connectedAt: now,
+      });
+    } catch (err) {
+      // Lost a race for this Stripe account (the unique index): the
+      // endpoints just registered belong to no connection.
+      await discardEndpoints(client, endpoints);
+      throw err;
+    }
   } else {
     // The same account keeps its endpoints (their secrets stay valid) and
     // its balance confirmation. Another account starts over.
@@ -651,8 +786,7 @@ export async function disconnectBrandStripe(db: Knex.Transaction, tenantId: stri
   if ((await openBrandPayouts(db, tenantId)) > 0) {
     throw new BrandStripeError('open_payouts', 'Payouts sent from this Stripe account are still in progress. Disconnect once they finish.');
   }
-  const pendingRecovery = await db(TABLES.OperatorRecoveryRequest).where({ tenantId, status: 'pending' }).first('id');
-  if (pendingRecovery) {
+  if (await recoveryOutstanding(db, tenantId)) {
     throw new BrandStripeError('open_payouts', 'A payout on this account is under review. Disconnect once that is resolved.');
   }
   try {

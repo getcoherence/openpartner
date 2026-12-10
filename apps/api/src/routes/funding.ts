@@ -29,7 +29,7 @@ import { requireAdmin, requireAuth } from '../auth.js';
 import { requireStripe } from '../stripe.js';
 import { tenantOf } from '../tenancy.js';
 import { getTenantBillingState } from '../billing-plan.js';
-import { fundingEnabled, FUNDING_TERMS_VERSION, minorToMajorString } from '../funding/state.js';
+import { fundingEnabled, FUNDING_TERMS_VERSION, minorToMajorString, tryTenantPayoutLock } from '../funding/state.js';
 import { getFundingAuthorization } from '../funding/reserve.js';
 import { ulid } from 'ulid';
 
@@ -212,7 +212,12 @@ fundingRouter.post('/billing/funding/complete', requireAuth, requireAdmin, async
 
   // One live authorization per tenant (unique tenantId, revoked rows
   // deleted on replace) — completing setup again rotates the mandate.
-  await db.transaction(async (trx) => {
+  // Under the tenant's payout lock, the one connecting a brand's own
+  // Stripe takes, and re-checked inside it: of a funding setup and a
+  // Stripe connection racing each other exactly one is recorded.
+  const refused = await db.transaction(async (trx): Promise<'busy' | 'brand_stripe_connected' | null> => {
+    if (!(await tryTenantPayoutLock(trx, tenantId))) return 'busy';
+    if (await onboardingBrandStripe(trx, tenantId)) return 'brand_stripe_connected';
     await trx(TABLES.HostedFundingAuthorization).where({ tenantId }).del();
     await trx(TABLES.HostedFundingAuthorization).insert({
       id: ulid(),
@@ -224,7 +229,12 @@ fundingRouter.post('/billing/funding/complete', requireAuth, requireAdmin, async
       acceptedAt: new Date(),
       revokedAt: null,
     });
+    return null;
   });
+  if (refused === 'busy') return res.status(409).json({ error: 'busy', detail: 'A payout run is in progress. Try again in a moment.' });
+  if (refused) {
+    return res.status(409).json({ error: refused, detail: 'This brand pays partners from its own Stripe account. Disconnect it before setting up commission funding.' });
+  }
 
   const auth = await getFundingAuthorization(db, tenantId);
   res.json({ ok: true, authorization: { acceptedAt: auth!.acceptedAt, termsVersion: auth!.termsVersion } });

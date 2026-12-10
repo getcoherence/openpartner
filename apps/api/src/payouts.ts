@@ -74,8 +74,8 @@ import {
 } from '@openpartner/db';
 import { REVSHARE_FEE_BPS, type OpenPartnerMode } from './stripe.js';
 import { db as platformDb } from './db.js';
-import { connectAccountReady, connectAccountUnder, connectNeedsFunding, resolvePayoutMethod } from './payout-method.js';
-import { brandStripeOffered, payerFor, payingBrandStripe } from './brand-stripe.js';
+import { connectAccountReady, connectNeedsFunding, resolvePayoutMethod } from './payout-method.js';
+import { brandStripeOffered, partnerOnBrandRail, payerFor, payingBrandStripe } from './brand-stripe.js';
 import { partnerPayoutHolds, type PayoutHoldReason } from './sanctions-screening.js';
 import { centsToStripeMinor, fromStripeMinor, majorToCents } from './stripe-amounts.js';
 import type { PayoutTransferMeta } from './payout-transfers.js';
@@ -239,8 +239,9 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
   // The two hosted rails must never both hold a commission. Connecting is
   // refused while funding is in motion; this is the planner's own check,
   // independent of that one.
+  // On every rail: a manual run after a rail change must not pay a
+  // commission a funded transfer may still deliver.
   const notFunded = (qb: Knex.QueryBuilder): void => {
-    if (!brandStripe) return;
     void qb.whereNotExists(
       db(TABLES.HostedFundingAllocation)
         .select(db.raw('1'))
@@ -286,10 +287,8 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
     // account can be paid. Any other id on the row (one from before the
     // brand connected) counts as no account: paid manually on `auto`,
     // reported as not connected when Stripe is forced.
-    const partner: PartnerRow =
-      brandStripe && !connectAccountUnder(stored, brandStripe.stripeAccountId)
-        ? { ...stored, stripeConnectAccountId: null }
-        : stored;
+    // The same holds for an account in a country that account can't pay.
+    const partner: PartnerRow = partnerOnBrandRail(stored, brandStripe);
 
     // Read the exact rows first and derive the total from them. The group
     // total and a later SELECT can disagree under READ COMMITTED (each

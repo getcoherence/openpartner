@@ -849,7 +849,12 @@ export async function handleConnectEvent(
         // Where the account lives and the country the partner gave are
         // set at onboarding (routes/connect.ts) and stay with the account.
         ...(stored?.accountId === account.id && stored.sourceAccountId ? { sourceAccountId: stored.sourceAccountId } : {}),
-        ...(stored?.accountId === account.id && stored.country ? { country: stored.country } : {}),
+        // Stripe's own country for the account wins over the one the
+        // partner picked: it decides whether the brand's account can pay it.
+        ...(stored?.accountId === account.id && (account.country || stored.country)
+          ? { country: account.country || stored.country }
+          : {}),
+        ...(stored?.accountId === account.id && stored.retiredAccountIds ? { retiredAccountIds: stored.retiredAccountIds } : {}),
         accountId: account.id,
         chargesEnabled: account.charges_enabled,
         payoutsEnabled: account.payouts_enabled,

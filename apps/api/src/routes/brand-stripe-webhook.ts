@@ -39,9 +39,11 @@ import { ipRateLimit } from '../middleware/rate-limit.js';
 import {
   PayerHeldError,
   brandStripeClient,
+  isCredentialError,
   noteStripeFailure,
   openEndpointSecret,
   payerOf,
+  sanitizeStripeError,
 } from '../brand-stripe.js';
 import { withTenantTransaction } from '../tenancy.js';
 import { handleConnectEvent } from './stripe-webhook.js';
@@ -150,7 +152,9 @@ brandStripeWebhookRouter.post(
       }
     } catch (err) {
       await noteStripeFailure(stripe, err);
-      console.error(`[brand-stripe] event ${event.id} (${event.type}) could not be applied for connection ${conn.id}`, err);
+      console.error(
+        `[brand-stripe] event ${event.id} (${event.type}) could not be applied for connection ${conn.id}: ${sanitizeStripeError(err)}`,
+      );
       return res.status(503).json({ error: 'retry' });
     }
     return res.json({ ok: true, skipped: event.type });
@@ -181,34 +185,50 @@ export async function sweepBrandStripeTransfers(opts: { days?: number; limit?: n
       out.skipped += 1;
       continue;
     }
-    const payouts = (await privilegedDb<PayoutRow>(TABLES.Payout)
-      .where({ tenantId: conn.tenantId })
-      .whereNotNull('stripeTransferId')
-      .whereRaw(`("metadata"->'payer'->>'accountId') = ?`, [conn.stripeAccountId])
-      .where('createdAt', '>=', since)
-      .orderBy('createdAt', 'desc')
-      .limit(opts.limit ?? 500)
-      .select('id', 'stripeTransferId', 'status', 'metadata')) as Array<
-      Pick<PayoutRow, 'id' | 'stripeTransferId' | 'status' | 'metadata'>
-    >;
-    for (const payout of payouts) {
-      try {
-        const transfer = await stripe.transfers.retrieve(payout.stripeTransferId!);
-        out.checked += 1;
-        const reversedNow = Number(transfer.amount_reversed ?? 0);
-        const fully = transfer.reversed === true || (reversedNow > 0 && reversedNow >= Number(transfer.amount));
-        if (reversedNow === 0 && !fully) continue;
-        // Already recorded: nothing to apply.
-        const recorded = (payout.metadata as { reversal?: { transferId?: string; amountReversedMinor?: number } } | null)?.reversal;
-        const seen = recorded?.transferId === transfer.id ? Number(recorded.amountReversedMinor ?? 0) : 0;
-        if (seen >= reversedNow && (!fully || payout.status === 'failed')) continue;
-        await applyBrandTransfer(conn, transfer, 'transfer.updated', stripe);
-        out.changed += 1;
-      } catch (err) {
-        await noteStripeFailure(stripe, err);
-        out.skipped += 1;
-        if ((err as { statusCode?: number }).statusCode === 401 || (err as { statusCode?: number }).statusCode === 403) break;
+    // Every payout in the window, a page at a time. A fixed newest-N would
+    // re-read the same rows every day and never reach an older reversal.
+    const page = opts.limit ?? 200;
+    let after: string | null = null;
+    let dead = false;
+    while (!dead) {
+      const payouts = (await privilegedDb<PayoutRow>(TABLES.Payout)
+        .where({ tenantId: conn.tenantId })
+        .whereNotNull('stripeTransferId')
+        .whereRaw(`("metadata"->'payer'->>'accountId') = ?`, [conn.stripeAccountId])
+        .where('createdAt', '>=', since)
+        .modify((qb) => {
+          if (after) void qb.where('id', '<', after);
+        })
+        .orderBy('id', 'desc')
+        .limit(page)
+        .select('id', 'stripeTransferId', 'status', 'metadata')) as Array<
+        Pick<PayoutRow, 'id' | 'stripeTransferId' | 'status' | 'metadata'>
+      >;
+      if (payouts.length === 0) break;
+      after = payouts[payouts.length - 1]!.id;
+      for (const payout of payouts) {
+        try {
+          const transfer = await stripe.transfers.retrieve(payout.stripeTransferId!);
+          out.checked += 1;
+          const reversedNow = Number(transfer.amount_reversed ?? 0);
+          const fully = transfer.reversed === true || (reversedNow > 0 && reversedNow >= Number(transfer.amount));
+          if (reversedNow === 0 && !fully) continue;
+          // Already recorded: nothing to apply.
+          const recorded = (payout.metadata as { reversal?: { transferId?: string; amountReversedMinor?: number } } | null)?.reversal;
+          const seen = recorded?.transferId === transfer.id ? Number(recorded.amountReversedMinor ?? 0) : 0;
+          if (seen >= reversedNow && (!fully || payout.status === 'failed')) continue;
+          await applyBrandTransfer(conn, transfer, 'transfer.updated', stripe);
+          out.changed += 1;
+        } catch (err) {
+          await noteStripeFailure(stripe, err);
+          out.skipped += 1;
+          if (isCredentialError(err)) {
+            dead = true;
+            break;
+          }
+        }
       }
+      if (payouts.length < page) break;
     }
   }
   return out;
