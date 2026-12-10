@@ -3,6 +3,7 @@ import type { PartnerRow, PayoutMethod, PayoutRailPreference } from '@openpartne
 import { stripe, type OpenPartnerMode } from './stripe.js';
 import { fundingEnabled } from './funding/state.js';
 import { getFundingAuthorization } from './funding/reserve.js';
+import { brandStripeOffered, onboardingBrandStripe } from './brand-stripe.js';
 
 /**
  * Which rail a partner's payout goes out on, from the tenant's rail
@@ -37,6 +38,14 @@ export interface PartnerStripeReadiness {
   detailsSubmitted?: boolean;
   /** `created` of the event it came from, in seconds. */
   eventCreated?: number;
+  /** The Stripe account this connected account belongs to, when that is a
+   *  brand's own (brand-stripe.ts). Absent = the instance's account. */
+  sourceAccountId?: string;
+  /** Accounts this partner had before, oldest first (routes/connect.ts). */
+  retiredAccountIds?: string[];
+  /** The country the partner gave when onboarding under a brand's
+   *  account. */
+  country?: string;
   updatedAt?: string;
 }
 
@@ -81,7 +90,10 @@ export async function connectPayoutsAvailable(
   railPreference: PayoutRailPreference,
   mode: OpenPartnerMode,
 ): Promise<boolean> {
-  if (!stripe || railPreference === 'manual') return false;
+  if (railPreference === 'manual') return false;
+  // A hosted brand paying from its own Stripe account (brand-stripe.ts).
+  if (mode !== 'selfhost' && (await brandStripeOffered()) && (await onboardingBrandStripe(db, tenantId))) return true;
+  if (!stripe) return false;
   if (!connectNeedsFunding(mode)) return true;
   return fundingEnabled() && (await getFundingAuthorization(db, tenantId)) !== null;
 }

@@ -75,6 +75,15 @@ import {
 import { REVSHARE_FEE_BPS, type OpenPartnerMode } from './stripe.js';
 import { db as platformDb } from './db.js';
 import { connectAccountReady, connectNeedsFunding, resolvePayoutMethod } from './payout-method.js';
+import {
+  brandStripeCapLeft,
+  brandStripeOffered,
+  noteBrandStripeCapReached,
+  sendBrandStripeCapNotice,
+  partnerOnBrandRail,
+  payerFor,
+  payingBrandStripe,
+} from './brand-stripe.js';
 import { partnerPayoutHolds, type PayoutHoldReason } from './sanctions-screening.js';
 import { centsToStripeMinor, fromStripeMinor, majorToCents } from './stripe-amounts.js';
 import type { PayoutTransferMeta } from './payout-transfers.js';
@@ -121,6 +130,9 @@ export interface PayoutRunResult {
    *  commissions stay approved and unclaimed until the hold lifts.
    *  `amount` is the gross owed. */
   heldForCompliance: Array<{ partnerId: string; currency: string; amount: number; reason: PayoutHoldReason }>;
+  /** Not sent because the brand's monthly cap on its own Stripe account
+   *  (brand-stripe.ts) would be passed. The commissions stay approved. */
+  heldForCap?: Array<{ partnerId: string; currency: string; amount: number }>;
   /** Connect-rail rows come back 'pending': the Payout intent is written
    *  and its commissions are frozen, but the transfer is posted later by
    *  `executePayoutTransfers`. Manual-rail rows are 'pending' too (the
@@ -148,6 +160,10 @@ export interface PayoutRunResult {
    *  drops them if it rolls back. Keep them out of responses and job logs
    *  (one entry per commission). */
   pendingNotifications: PendingPayoutNotification[];
+  /** The brand's monthly Stripe cap held payouts back and its admins
+   *  haven't heard this month: the cap, to mail once the run commits
+   *  (`dispatchPayoutNotifications`). */
+  pendingCapNotice?: string;
 }
 
 /** A manual-rail payout's webhooks: payout.created, plus commission.paid
@@ -171,7 +187,9 @@ export interface PendingPayoutNotification {
 export function dispatchPayoutNotifications(
   tenantId: string,
   pending: readonly PendingPayoutNotification[],
+  capNotice?: string,
 ): void {
+  if (capNotice) void sendBrandStripeCapNotice(tenantId, capNotice);
   for (const { payout, commissions } of pending) {
     dispatchEvent(tenantId, 'payout.created', payout);
     void dispatchCommissionEvents(tenantId, 'commission.paid', commissions, { payoutId: payout.payoutId });
@@ -228,9 +246,46 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
   // Grouped on the upper-cased code: commissions booked before ingest
   // normalised currencies can say "inr", and they are the same rupees as
   // "INR" — one balance, one payout.
+  // A hosted brand paying from its own Stripe account (brand-stripe.ts):
+  // its Connect payouts are direct transfers made with the brand's key,
+  // not funded ones. Only while the connection is working and the brand
+  // has confirmed it holds funds back; otherwise hosted Connect stays on
+  // the fail-closed guard below.
+  const brandStripe =
+    mode !== 'selfhost' && (await brandStripeOffered(platformDb)) ? await payingBrandStripe(db, tenantId) : null;
+  // The two hosted rails must never both hold a commission. Connecting is
+  // refused while funding is in motion; this is the planner's own check,
+  // independent of that one.
+  // On every rail: a manual run after a rail change must not pay a
+  // commission a funded transfer may still deliver.
+  const notFunded = (qb: Knex.QueryBuilder): void => {
+    void qb.whereNotExists(
+      db(TABLES.HostedFundingAllocation)
+        .select(db.raw('1'))
+        .whereRaw(`"${TABLES.HostedFundingAllocation}"."commissionId" = "${TABLES.Commission}"."id"`)
+        .whereNotIn('state', ['released', 'canceled']),
+    );
+    if (!brandStripe) return;
+    // Nor one whose funded batch collected money nobody has disposed of
+    // yet (funding/reserve.ts has the same guard): paying it on another
+    // rail before the residual is refunded or credited pays it twice.
+    void qb.whereNotExists(
+      db({ ca: TABLES.HostedFundingAllocation })
+        .join({ cb: TABLES.HostedFundingBatch }, 'cb.id', 'ca.batchId')
+        .select(db.raw('1'))
+        .whereRaw(`"ca"."commissionId" = "${TABLES.Commission}"."id"`)
+        .where('ca.state', 'canceled')
+        .whereNot('cb.status', 'released')
+        .where((q) => {
+          void q.whereNull('cb.residualDisposition').orWhere('cb.residualDisposition', 'manual_payout');
+        }),
+    );
+  };
+
   const groups = (await db(TABLES.Commission)
     .where({ tenantId, status: 'approved' })
     .whereNull('payoutId')
+    .modify(notFunded)
     .groupByRaw('"partnerId", upper("currency")')
     .select('partnerId', db.raw('upper("currency") as currency'))) as Array<{ partnerId: string; currency: string }>;
 
@@ -239,6 +294,9 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
   const skippedUnfunded: PayoutRunResult['skippedUnfunded'] = [];
   const heldForClawback: PayoutRunResult['heldForClawback'] = [];
   const heldForCompliance: PayoutRunResult['heldForCompliance'] = [];
+  const heldForCap: NonNullable<PayoutRunResult['heldForCap']> = [];
+  // What is left of the brand's monthly cap, counted down as this run plans.
+  const cap = brandStripe ? await brandStripeCapLeft(db, brandStripe) : null;
   const pendingNotifications: PendingPayoutNotification[] = [];
   const fundingCandidates: Array<{ currency: string; candidate: ReservationCandidate }> = [];
 
@@ -258,18 +316,25 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
   );
 
   for (const group of groups) {
-    const partner = await db<PartnerRow>(TABLES.Partner).where({ id: group.partnerId }).first();
-    if (!partner) continue;
+    const stored = await db<PartnerRow>(TABLES.Partner).where({ id: group.partnerId }).first();
+    if (!stored) continue;
+    // Under a brand's own Stripe, only an account onboarded under that
+    // account can be paid. Any other id on the row (one from before the
+    // brand connected) counts as no account: paid manually on `auto`,
+    // reported as not connected when Stripe is forced.
+    // The same holds for an account in a country that account can't pay.
+    const partner: PartnerRow = partnerOnBrandRail(stored, brandStripe);
 
     // Read the exact rows first and derive the total from them. The group
     // total and a later SELECT can disagree under READ COMMITTED (each
     // statement takes a fresh snapshot), and the transfer amount must
     // equal the sum of the commissions we actually claim — never a stale
     // aggregate.
-    const commissions = await db<CommissionRow>(TABLES.Commission)
+    const commissions = (await db<CommissionRow>(TABLES.Commission)
       .where({ partnerId: group.partnerId, status: 'approved' })
       .whereRaw('upper("currency") = ?', [group.currency])
-      .whereNull('payoutId');
+      .whereNull('payoutId')
+      .modify(notFunded)) as CommissionRow[];
     if (commissions.length === 0) continue;
     // Summed in hundredths, the storage precision, so the total is exact.
     const grossCents = commissions.reduce((s, c) => s + majorToCents(c.amount), 0);
@@ -294,7 +359,7 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
     }
 
     // Hosted Connect goes through the funding pipeline (below) or nowhere.
-    const fundedRail = method === 'stripe_connect' && connectNeedsFunding(mode);
+    const fundedRail = method === 'stripe_connect' && connectNeedsFunding(mode) && !brandStripe;
 
     // Preflight: a linked Connect account that hasn't finished onboarding
     // will 400 on transfers.create. Decide up front and take a path that
@@ -358,6 +423,17 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
     if (thresholdCents > 0 && group.currency === thresholdCurrency && amountCents < thresholdCents) {
       skipped.push({ partnerId: partner.id, currency: group.currency, amount });
       continue;
+    }
+
+    // The brand's monthly cap on its own Stripe account. Checked before
+    // anything is claimed or written; smaller payouts later in the run can
+    // still fit under it.
+    if (cap && canTransfer && !fundedRail && group.currency === cap.currency) {
+      if (amountMinor > cap.leftMinor) {
+        heldForCap.push({ partnerId: partner.id, currency: group.currency, amount });
+        continue;
+      }
+      cap.leftMinor -= amountMinor;
     }
 
     const platformFee = mode === 'revshare' ? Math.round(amount * REVSHARE_FEE_BPS) / 10000 : 0;
@@ -435,6 +511,7 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
         ...(canTransfer
           ? ({
               transferState: 'intent',
+              ...(brandStripe ? { payer: payerFor(brandStripe) } : {}),
               destinationAccountId: partner.stripeConnectAccountId!,
               amountMinor,
               mode,
@@ -615,6 +692,10 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
     }
   }
 
+  // The cap held something back: the brand's admins hear once a month.
+  const pendingCapNotice =
+    heldForCap.length > 0 && brandStripe ? await noteBrandStripeCapReached(db, brandStripe) : null;
+
   return {
     runId,
     mode,
@@ -623,6 +704,8 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
     skippedUnfunded,
     heldForClawback,
     heldForCompliance,
+    ...(heldForCap.length > 0 ? { heldForCap } : {}),
     pendingNotifications,
+    ...(pendingCapNotice ? { pendingCapNotice } : {}),
   };
 }

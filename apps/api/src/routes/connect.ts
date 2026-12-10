@@ -23,7 +23,22 @@ import type Stripe from 'stripe';
 import { z } from '../zod.js';
 import { TABLES, type PartnerRow } from '@openpartner/db';
 import { requireAuth, requirePartnerOrAdmin } from '../auth.js';
-import { requireStripe } from '../stripe.js';
+import { getMode, requireStripe } from '../stripe.js';
+import {
+  PayerHeldError,
+  brandStripeClient,
+  brandStripeCountries,
+  brandStripeOffered,
+  brandStripeReaches,
+  isAccountGone,
+  noteStripeFailure,
+  recordAccountRead,
+  onboardingBrandStripe,
+} from '../brand-stripe.js';
+import type { BrandStripeConnectionRow } from '@openpartner/db';
+import type { Knex } from 'knex';
+import type { Response } from 'express';
+import type { PartnerStripeReadiness } from '../payout-method.js';
 import { tenantOf } from '../tenancy.js';
 import { readConnectSettings } from '../connect-settings.js';
 import { countryCodeSchema } from '../country-access.js';
@@ -41,6 +56,43 @@ const startSchema = linkSchema.extend({
 
 export const connectRouter = Router();
 
+/**
+ * Whose Stripe account partners onboard under. On a hosted brand that pays
+ * from its own Stripe (brand-stripe.ts) it is the brand's, reached with the
+ * brand's key; everywhere else the instance's. Never mixed: an account
+ * created under one can't be paid from the other.
+ */
+async function connectClient(db: Knex, tenantId: string): Promise<{ stripe: Stripe; brand: BrandStripeConnectionRow | null }> {
+  if (getMode() !== 'selfhost' && (await brandStripeOffered())) {
+    const brand = await onboardingBrandStripe(db, tenantId);
+    if (brand) return { stripe: brandStripeClient(brand), brand };
+  }
+  return { stripe: requireStripe(), brand: null };
+}
+
+/** The brand's key can't be used right now: the partner can't do anything
+ *  about it, and it is not a server fault. */
+function brandUnavailable(res: Response, err: unknown): boolean {
+  if (err instanceof PayerHeldError || (err as { statusCode?: number })?.statusCode === 401 || (err as { statusCode?: number })?.statusCode === 403) {
+    res.status(409).json({ error: 'stripe_payouts_unavailable' });
+    return true;
+  }
+  return false;
+}
+
+const readinessOf = (partner: Pick<PartnerRow, 'metadata'>): PartnerStripeReadiness | undefined =>
+  (partner.metadata as { stripe?: PartnerStripeReadiness } | null)?.stripe;
+
+/** Whether the partner's saved account belongs to the account partners
+ *  onboard under now. One from before a brand connected its own Stripe
+ *  does not, and is treated as no account. */
+function accountIsCurrent(partner: PartnerRow, brand: BrandStripeConnectionRow | null): boolean {
+  if (!partner.stripeConnectAccountId) return false;
+  if (!brand) return !readinessOf(partner)?.sourceAccountId;
+  const r = readinessOf(partner);
+  return r?.accountId === partner.stripeConnectAccountId && r.sourceAccountId === brand.stripeAccountId;
+}
+
 connectRouter.post(
   '/partners/:id/connect/start',
   requireAuth,
@@ -50,15 +102,46 @@ connectRouter.post(
     const body = startSchema.safeParse(req.body);
     if (!body.success) return res.status(400).json({ error: 'invalid_body', detail: body.error.flatten() });
 
-    const stripe = requireStripe();
     const partner = await db<PartnerRow>(TABLES.Partner).where({ id: req.params.id, tenantId }).first();
     if (!partner) return res.status(404).json({ error: 'partner_not_found' });
+    let stripe: Stripe;
+    let brand: BrandStripeConnectionRow | null;
+    try {
+      ({ stripe, brand } = await connectClient(db, tenantId));
+    } catch (err) {
+      if (brandUnavailable(res, err)) return;
+      throw err;
+    }
+    try {
 
     const settings = await readConnectSettings(db, tenantId);
-    let isCustom = settings.accountMode === 'custom_payouts';
-    let accountId = partner.stripeConnectAccountId;
+    // Under a brand's own Stripe the account is always Standard: the
+    // partner owns it, and Stripe onboards them.
+    let isCustom = !brand && settings.accountMode === 'custom_payouts';
+    const previousAccountId = partner.stripeConnectAccountId;
+    let accountId = accountIsCurrent(partner, brand) ? previousAccountId : null;
+    if (brand && accountId) {
+      // The partner may have deleted the account or revoked access since.
+      // Stripe says so positively; then they start again with a new one.
+      try {
+        await stripe.accounts.retrieve(accountId);
+      } catch (err) {
+        if (!isAccountGone(err)) throw err;
+        accountId = null;
+      }
+    }
     if (!accountId) {
       let custom: Partial<Stripe.AccountCreateParams> = {};
+      if (brand) {
+        // Stripe will create an account anywhere and only refuse at the
+        // transfer, so the country is checked before the partner starts.
+        const country = body.data.country;
+        if (!country) return res.status(400).json({ error: 'country_required', countries: brandStripeCountries(brand.country) });
+        if (!brandStripeReaches(brand.country, country)) {
+          return res.status(409).json({ error: 'country_not_supported', countries: brandStripeCountries(brand.country) });
+        }
+        custom = { country };
+      }
       if (isCustom) {
         const country = body.data.country;
         if (!country) return res.status(400).json({ error: 'country_required' });
@@ -91,13 +174,19 @@ connectRouter.post(
       };
       // Changing settings after a rolled-back attempt must not reuse a key
       // with different Stripe parameters. Identical retries still deduplicate.
+      const generation =
+        ((readinessOf(partner) as { retiredAccountIds?: string[] } | undefined)?.retiredAccountIds?.length ?? 0) +
+        (previousAccountId ? 1 : 0);
       const fingerprint = createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 24);
       let account: Stripe.Account;
       try {
         account = await stripe.accounts.create(params, {
           // If account-link creation fails, the request's DB transaction rolls
           // back. Reuse the Stripe account when the partner retries that request.
-          idempotencyKey: `connect-account:${tenantId}:${partner.id}:${fingerprint}`,
+          // A replaced account moves the key on. Stripe replays the saved
+          // response for a repeated key, which would hand back the account
+          // that was just found deleted.
+          idempotencyKey: `connect-account:${tenantId}:${partner.id}:${fingerprint}${generation ? `:g${generation}` : ''}`,
         });
       } catch (err) {
         // Stripe refusing the account (a country it can't onboard, or no
@@ -114,7 +203,12 @@ connectRouter.post(
       // readiness the first has since earned.
       await db<PartnerRow>(TABLES.Partner)
         .where({ id: partner.id, tenantId })
-        .whereNull('stripeConnectAccountId')
+        .where((qb) => {
+          void qb.whereNull('stripeConnectAccountId');
+          // An account under another Stripe account is replaced; it is
+          // kept below as history.
+          if (previousAccountId) void qb.orWhere({ stripeConnectAccountId: previousAccountId });
+        })
         .update({
           stripeConnectAccountId: accountId,
           // Readiness is stored beside the id, so it goes with it: whatever
@@ -122,6 +216,10 @@ connectRouter.post(
           metadata: db.raw(`jsonb_set(coalesce("metadata", '{}'::jsonb), '{stripe}', ?::jsonb, true)`, [
             JSON.stringify({
               accountId,
+              ...(brand ? { sourceAccountId: brand.stripeAccountId, country: body.data.country } : {}),
+              ...(previousAccountId && previousAccountId !== accountId
+                ? { retiredAccountIds: [...((readinessOf(partner) as { retiredAccountIds?: string[] } | undefined)?.retiredAccountIds ?? []), previousAccountId] }
+                : {}),
               chargesEnabled: false,
               payoutsEnabled: false,
               detailsSubmitted: false,
@@ -135,7 +233,7 @@ connectRouter.post(
         .first('stripeConnectAccountId');
       // A concurrent start linked first. Its account is the partner's.
       if (linked?.stripeConnectAccountId) accountId = linked.stripeConnectAccountId;
-    } else {
+    } else if (!brand) {
       // The saved account's type controls its onboarding even if the admin
       // has since selected a different type for new partners.
       const account = await stripe.accounts.retrieve(accountId);
@@ -161,6 +259,11 @@ connectRouter.post(
     });
 
     res.json({ url: link.url, expiresAt: link.expires_at });
+    } catch (err) {
+      await noteStripeFailure(stripe, err);
+      if (brand && brandUnavailable(res, err)) return;
+      throw err;
+    }
   },
 );
 
@@ -179,7 +282,8 @@ connectRouter.post(
 
     // Standard accounts manage their details in their own Stripe dashboard;
     // Stripe only issues account_update links for Custom accounts.
-    const stripe = requireStripe();
+    const { stripe, brand } = await connectClient(db, tenantId).catch(() => ({ stripe: null, brand: null }));
+    if (!stripe || brand || !accountIsCurrent(partner, brand)) return res.status(409).json({ error: 'not_a_custom_account' });
     const account = await stripe.accounts.retrieve(partner.stripeConnectAccountId);
     if (account.type !== 'custom') return res.status(409).json({ error: 'not_a_custom_account' });
 
@@ -203,20 +307,46 @@ connectRouter.get(
     const partner = await db<PartnerRow>(TABLES.Partner).where({ id: req.params.id, tenantId }).first();
     if (!partner) return res.status(404).json({ error: 'partner_not_found' });
 
-    if (!partner.stripeConnectAccountId) {
+    let stripe: Stripe;
+    let brand: BrandStripeConnectionRow | null;
+    try {
+      ({ stripe, brand } = await connectClient(db, tenantId));
+    } catch (err) {
+      if (brandUnavailable(res, err)) return;
+      throw err;
+    }
+    if (!accountIsCurrent(partner, brand)) {
       const settings = await readConnectSettings(db, tenantId);
       return res.json({
         connected: false,
-        accountMode: settings.accountMode,
-        activityDescriptionPrefilled: settings.accountMode === 'custom_payouts' && !!settings.productDescription,
+        accountMode: brand ? 'standard' : settings.accountMode,
+        activityDescriptionPrefilled: !brand && settings.accountMode === 'custom_payouts' && !!settings.productDescription,
+        // Under a brand's own Stripe the partner picks a country first,
+        // from the ones that account can pay.
+        ...(brand ? { countryRequired: true, countries: brandStripeCountries(brand.country) } : {}),
       });
     }
 
-    const stripe = requireStripe();
-    const account = await stripe.accounts.retrieve(partner.stripeConnectAccountId);
+    let account: Stripe.Account;
+    try {
+      account = await stripe.accounts.retrieve(partner.stripeConnectAccountId!);
+    } catch (err) {
+      if (brand && isAccountGone(err)) {
+        // Deleted, or access revoked: the partner connects again, and
+        // nothing more is sent to the old account.
+        await recordAccountRead(db, tenantId, partner.stripeConnectAccountId!, null);
+        return res.json({ connected: false, accountMode: 'standard', countryRequired: true, countries: brandStripeCountries(brand.country) });
+      }
+      await noteStripeFailure(stripe, err);
+      if (brand && brandUnavailable(res, err)) return;
+      throw err;
+    }
     // Stripe doesn't contact a Custom account's holder when it needs more
     // details, so the portal asks before payouts pause. /connect/start's
     // onboarding link collects what's due.
+    // Under a brand's own Stripe this read is also how the partner becomes
+    // ready: that account's events may never reach this install.
+    if (brand) await recordAccountRead(db, tenantId, account.id, account);
     const requirements = account.requirements;
     const requirementsDue = !!(requirements?.currently_due?.length || requirements?.past_due?.length);
     res.json({

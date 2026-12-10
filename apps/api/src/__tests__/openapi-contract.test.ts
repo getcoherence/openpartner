@@ -1233,6 +1233,18 @@ describe.skipIf(skipIntegration)('documented API contract', () => {
     }
   });
 
+  it('Pay with Stripe: every route answers as documented when nothing is connected', async () => {
+    // The feature is off by default, so these are the answers every
+    // integration sees first. The connected paths are in brand-stripe.test.ts.
+    check('getBrandStripe', await admin.get('/config/brand-stripe'));
+    check('connectBrandStripe', await admin.put('/config/brand-stripe', { key: 'x' }));
+    check('connectBrandStripe', await admin.put('/config/brand-stripe', { key: 'rk_' + 'test_ContractKey0123456789' }));
+    check('confirmBrandStripeBalance', await admin.post('/config/brand-stripe/confirm-balance'));
+    check('setBrandStripeCap', await admin.put('/config/brand-stripe/cap', { monthlyCap: 100 }));
+    check('getBrandStripeBalance', await admin.get('/config/brand-stripe/balance'));
+    check('disconnectBrandStripe', await admin.delete('/config/brand-stripe'));
+  });
+
   it('exercised every documented operation', () => {
     const missed = [...operations.keys()].filter((id) => !exercised.has(id));
     expect(missed).toEqual([]);

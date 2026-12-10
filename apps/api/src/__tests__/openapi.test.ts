@@ -58,6 +58,7 @@ const DOCUMENTED_ROUTERS: Record<string, Router> = {
   bonuses: (await import('../routes/bonuses.js')).bonusesRouter,
   payouts: (await import('../routes/payouts.js')).payoutsRouter,
   paypal: (await import('../routes/paypal.js')).paypalRouter,
+  brandStripe: (await import('../routes/brand-stripe.js')).brandStripeRouter,
   payoutProfiles: (await import('../routes/payout-profiles.js')).payoutProfilesRouter,
   dashboard: (await import('../routes/dashboard.js')).dashboardRouter,
   funnel: (await import('../routes/funnel.js')).funnelRouter,

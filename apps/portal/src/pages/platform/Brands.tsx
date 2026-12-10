@@ -6,6 +6,7 @@ import { Button, Card, ErrorBanner, Label, Page, Select, Textarea, formatDate } 
 import { ApprovalBadge, Pill, StatusBadge } from './components.js';
 import { TrackingGatePanel } from './TrackingGate.js';
 import { SetupWizardPanel } from './SetupWizardSettings.js';
+import { BrandStripePanel } from './BrandStripeSettings.js';
 import { SupportPanel } from './SupportSettings.js';
 import { ScreeningDetail, screeningSummary } from './ScreeningReview.js';
 import {
@@ -125,6 +126,7 @@ export function BrandsPage({ operator }: { operator: PlatformOperator }) {
 
       <TrackingGatePanel canWrite={canWrite} />
       <SetupWizardPanel canWrite={canWrite} />
+      <BrandStripePanel canWrite={canWrite} />
       <SupportPanel canWrite={canWrite} />
 
       <ErrorBanner error={actionError ? friendlyPlatformError(actionError) : brands.error} />

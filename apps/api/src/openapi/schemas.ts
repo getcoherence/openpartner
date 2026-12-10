@@ -889,6 +889,13 @@ export const PayoutRunResult = z
       description:
         'OpenPartner Cloud: Stripe payouts not made this run because the partner is on a compliance hold (`GET /payouts/holds`). Their commissions stay approved and are paid on the first run after the hold lifts. `amount` is what they are owed.',
     }),
+    heldForCap: z
+      .array(moneyGroup)
+      .optional()
+      .openapi({
+        description:
+          'OpenPartner Cloud, Pay with Stripe: payouts not sent this run because they would pass your monthly cap (`PUT /config/brand-stripe/cap`). Their commissions stay approved.',
+      }),
     payouts: z.array(
       z.object({
         payoutId: id,
@@ -1162,6 +1169,41 @@ export const BulkConfirmResult = z
     ),
   })
   .openapi('BulkConfirmResult');
+
+// ---------- Pay with Stripe ----------
+
+export const BrandStripeConnection = z
+  .object({
+    connected: z.boolean().openapi({ description: 'A key is saved. False once disconnected, or before any key was.' }),
+    status: z.enum(['active', 'invalid', 'disconnected']).nullable().openapi({
+      description: '`invalid`: Stripe refused the key. Payouts already started wait, and resume when a new key for the same Stripe account is saved. Null: never connected.',
+    }),
+    keyPreview: z.string().nullable().openapi({ description: 'The key’s last 4 characters. The key is never returned.' }),
+    stripeAccountId: z.string().nullable().openapi({ description: 'Your Stripe account (`acct_…`). Kept after a disconnect so past payouts stay readable.' }),
+    country: z.string().nullable(),
+    defaultCurrency: z.string().nullable(),
+    livemode: z.boolean().nullable(),
+    webhooks: z.boolean().openapi({ description: 'OpenPartner registered its two webhook endpoints on your account. Without them a reversal is picked up by a daily check instead.' }),
+    webhookError: z.string().nullable(),
+    balanceConfirmed: z.boolean().openapi({ description: 'You confirmed money is held back in Stripe for payouts. Nothing is sent until then.' }),
+    openPayouts: z.number().int().openapi({ description: 'Payouts from this account that are not finished. Disconnecting, or switching to another Stripe account, waits for them.' }),
+    monthlyCap: z.number().nullable().openapi({ description: 'The most sent to partners in a calendar month (UTC), in `defaultCurrency`. Null: no cap.' }),
+    sentThisMonth: z.number().openapi({ description: 'What counts against the cap so far this month, in `defaultCurrency`.' }),
+    lastError: z.string().nullable().openapi({ description: 'What Stripe said when it refused the key.' }),
+    connectedAt: tsNullable,
+    verifiedAt: tsNullable,
+    disconnectedAt: tsNullable,
+  })
+  .openapi('BrandStripeConnection');
+
+export const BrandStripeStatus = z
+  .object({
+    offered: z.boolean().openapi({ description: 'Pay with Stripe is available to this account. OpenPartner Cloud only.' }),
+    connection: BrandStripeConnection,
+    permissions: z.array(z.object({ name: z.string(), level: z.string() })).openapi({ description: 'The permissions the restricted key needs, as Stripe names them.' }),
+    countries: z.array(z.string()).openapi({ description: 'Partner countries your Stripe account can pay. Partners elsewhere stay on manual payouts.' }),
+  })
+  .openapi('BrandStripeStatus');
 
 // ---------- Pay with PayPal ----------
 

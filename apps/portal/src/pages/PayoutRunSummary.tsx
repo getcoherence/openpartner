@@ -28,6 +28,7 @@ export interface PayoutRunResult {
   skippedUnfunded?: MoneyGroup[];
   heldForClawback?: Array<MoneyGroup & { clawbackAmount: number }>;
   heldForCompliance?: Array<MoneyGroup & { reason: HoldReason }>;
+  heldForCap?: MoneyGroup[];
 }
 
 const METHOD: Record<string, string> = {
@@ -61,9 +62,10 @@ export function PayoutRunSummary({ result, onDismiss }: { result: PayoutRunResul
   const held = result.heldForCompliance ?? [];
   const clawback = result.heldForClawback ?? [];
   const unfunded = result.skippedUnfunded ?? [];
+  const capped = result.heldForCap ?? [];
   const toSend = payouts.filter((p) => p.method === 'manual' && p.status === 'pending').length;
   const nothing =
-    payouts.length + skippedBelowThreshold.length + held.length + clawback.length + unfunded.length === 0;
+    payouts.length + skippedBelowThreshold.length + held.length + clawback.length + unfunded.length + capped.length === 0;
   const note = nothing
     ? 'No partner has approved commissions waiting.'
     : toSend > 0
@@ -123,6 +125,20 @@ export function PayoutRunSummary({ result, onDismiss }: { result: PayoutRunResul
             hint="Below your payout threshold. Their approved commissions roll into the next run."
           >
             {skippedBelowThreshold.map((g) => (
+              <Row key={`${g.partnerId}:${g.currency}`}>
+                <PartnerCell name={g.partnerName} id={g.partnerId} />
+                <Amount>{money(g.amount, g.currency)}</Amount>
+              </Row>
+            ))}
+          </Section>
+        )}
+
+        {capped.length > 0 && (
+          <Section
+            title="Over your monthly Stripe cap"
+            hint="Not sent. Raise the cap in Settings to send them now, or they go out next month."
+          >
+            {capped.map((g) => (
               <Row key={`${g.partnerId}:${g.currency}`}>
                 <PartnerCell name={g.partnerName} id={g.partnerId} />
                 <Amount>{money(g.amount, g.currency)}</Amount>

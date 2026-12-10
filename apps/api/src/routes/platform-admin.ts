@@ -19,6 +19,7 @@
  *     the PlatformAdmin contract).
  */
 
+import { getBrandStripeSettings, setBrandStripeSettings } from '../brand-stripe.js';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { offsetDateTime, z } from '../zod.js';
 import { ulid } from 'ulid';
@@ -1514,6 +1515,29 @@ platformAdminRouter.put(
     const actor = req.platformAdminActor!;
     const settings = await setSetupWizardSettings(db, body.data, actor.email);
     await writeAudit(db, { actor, action: 'setup_wizard.settings', targetType: 'platform', detail: { ...settings } });
+    res.json({ settings });
+  },
+);
+
+// --------------------------------------------------------------------------
+// Pay with Stripe (brand-stripe.ts): whether hosted brands may connect their
+// own Stripe account to pay partners. Off until an operator turns it on.
+// --------------------------------------------------------------------------
+
+platformAdminRouter.get('/platform-admin/brand-stripe', requirePlatformAdmin, async (_req, res) => {
+  res.json({ settings: await getBrandStripeSettings(db) });
+});
+
+platformAdminRouter.put(
+  '/platform-admin/brand-stripe',
+  requirePlatformAdmin,
+  requirePlatformAdminWrite,
+  async (req, res) => {
+    const body = z.object({ enabled: z.boolean() }).strict().safeParse(req.body ?? {});
+    if (!body.success) return res.status(400).json({ error: 'invalid_body', detail: body.error.flatten() });
+    const actor = req.platformAdminActor!;
+    const settings = await setBrandStripeSettings(db, body.data, actor.email);
+    await writeAudit(db, { actor, action: 'brand_stripe.settings', targetType: 'platform', detail: { ...settings } });
     res.json({ settings });
   },
 );

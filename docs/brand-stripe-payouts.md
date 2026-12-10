@@ -1,9 +1,12 @@
 # Brand Stripe payouts — spec
 
-**Status:** proposal, nothing built. Written Dec 9 2026. Revised the same day
-after a sandbox spike and an independent review (Codex); see "Review" at the
-end. The review's verdict: the money flow is sound, the first draft's "small
-helper plus the existing executor" was not. The requirements below replace it.
+**Status:** built behind an ops switch that is **off by default**
+(`/platform` → Brands → Pay with Stripe). Written Dec 9 2026 and revised the
+same day after a sandbox spike and an independent review (Codex); see
+"Review" at the end. "What is built" below says what exists, what does not,
+and what was run against a real Stripe sandbox. Counsel and tax (open
+decision 2) are still launch gates: the switch stays off until they are
+answered.
 
 Lets a hosted brand pay its partners automatically through Stripe, from the
 brand's own Stripe balance. OpenPartner plans the payout and tells Stripe to
@@ -337,6 +340,90 @@ Stripe bills the brand, as the platform, its Connect fees. Stripe's pricing
 page lists $2 per monthly active account, 0.25% of payout volume and $0.25
 per payout where the platform handles pricing. The setup card should link to
 Stripe's pricing rather than quote it.
+
+## What is built
+
+Code: `apps/api/src/brand-stripe.ts` (connection, payer identity, clients),
+`routes/brand-stripe.ts` (settings), `routes/brand-stripe-webhook.ts` (events
+and the daily re-read), and the payer-aware changes in `payouts.ts`,
+`payout-transfers.ts`, `operator-recovery.ts` and `routes/connect.ts`.
+Portal: `pages/admin/BrandStripeCard.tsx`, the country picker in
+`pages/Connect.tsx`.
+
+| Section | Built | Not built |
+|---|---|---|
+| 1 Payer identity | `Payout.metadata.payer` frozen on the intent; every executor and recovery call resolves its client from it; held, never a fallback; the platform's own account and an account already backing another brand are refused | |
+| 2 Connection | Table, key sealed to tenant and row, rotation for the same account, another account or a disconnect refused while payouts are open or a recovery decision still has Stripe to check, disconnect keeps the row, key version guards a stale worker. A key for the install's own account is refused, and nothing connects when that account can't be read | Setup proves the key can read; Account Links and Transfers write are first proven by use |
+| 3 Errors | 401 and 403 are never "no transfer exists" (on every rail); the connection goes `invalid` and its payouts are held; a new key for the same account resumes under the same idempotency key. The brand's full admins are emailed once per refusal | |
+| 4 Callers | Executor, operator recovery, partner Connect routes | |
+| 5 Rail transitions | Connecting refused while funding is authorized or in motion (finished funding history does not block); funding setup refused while connected, under the same tenant lock so the two can't both be recorded; on every rail the planner skips commissions with a live funding allocation | |
+| 6 Webhooks | Two endpoints per connection, tenant from the URL only, object re-read from Stripe before anything is applied, daily re-read of every payout in the last 90 days; the daily job lists each payout's whole transfer group, so a transfer that landed late raises the orphan alarm; endpoints are registered only after the connection has committed (and by the daily job if that failed), so a failed save leaves nothing in the brand's Stripe | A pinned API version on the endpoints. Event-id dedupe (applying is idempotent instead). Delivery to a public URL has not been observed |
+| 7 Reversals | Shipped separately (the direct-rail fix): reversed amount on the payout, clawbacks capped by what the partner holds | Compensating adjustments, by design (docs/refund-clawback-netting.md) |
+| 8 Readiness | Tied to the account and to the Stripe account it lives under; an account from before the brand connected is replaced and its id kept. The account is read from Stripe before a payout's first transfer and when the partner opens their Stripe page, and what Stripe says is stored, so readiness does not depend on events arriving | |
+| 9 Countries | Country asked first and checked, then replaced by the country Stripe reports for the account; US brands reach US, GB, DE, CA; one rule (`partnerOnBrandRail`) decides for the planner and for what the partner is told: no payable account under the brand's Stripe means manual on `auto`, not connected when Stripe is forced | |
+| 10 Balance | Payouts start only after the admin confirms funds are held back; available against planned, per currency, on the card | The same view on the Payouts page. A short-balance email |
+| 11 Routes, switch | All of it. A privileged admin API key may call the routes, like the PayPal ones. Switch off: nothing new connects and no first transfer is sent; payouts Stripe may already have seen are still reconciled, and a refused key can still be replaced for the same account | |
+| Portability | The payer is on every exported payout. An imported open payout whose payer is a brand account is held on the new install, never sent with that install's own key | The connection's own account id and dates in the export. An explicit quarantine state |
+| Security | Tenant-bound sealing, sanitized errors, no route takes an amount or destination. An optional monthly cap (`PUT /config/brand-stripe/cap`) in the account's default currency: a payout that would pass it is not planned, the run reports it (`heldForCap`) and the admins are emailed once that month | A cap across currencies. An email for every run |
+
+**Run against a real Stripe sandbox (test mode, US account, the five-permission key):**
+
+- Connecting: every permission check passed, and the key was refused while
+  the install's own Stripe key was for the same account.
+- A partner onboarded under the account; India was refused before any
+  account was created.
+- A payout was refused while the partner's account was not ready, then a $1
+  transfer went out once it was, and the balance view dropped by $1.
+- The transfer was reversed in Stripe, part then all. The daily re-read
+  recorded both and marked the payout failed.
+- **Found and fixed:** deleting the partner's Stripe account made Stripe
+  answer 403 for that account, which was read as the brand's key being
+  refused and would have held every payout the brand had. Only a refusal of
+  the key itself does that now.
+
+A second review (Codex) of the built code found fourteen defects, fixed
+with tests: the platform-account check failing open, disconnect while a
+recovery re-check was outstanding, held payouts crowding the executor's
+queue, funding setup racing a connection, a first transfer going out after
+the switch was turned off, the daily re-read stopping at 500 payouts,
+readiness that only an event could set, key text reaching a payout's stored
+error, funding history blocking a connection forever, and an idempotency
+key that would replay a deleted account.
+
+A check of those fixes found five more, also fixed: a destination that
+can't be read no longer blocks the queue, an unsent payout is abandoned
+(not stranded) when the switch goes off, a read no longer out-ranks the
+event that re-enables an account, funding setup waits for the lock instead
+of dropping a mandate, and commissions whose funded batch holds an
+undecided residual stay off this rail.
+
+Then closed (Dec 10): the daily re-read covers whole transfer groups, the
+compliance-hold listing uses the planner's rule, endpoints are registered
+after the save commits, admins are emailed when the key is refused, the
+monthly cap exists, and the routes are in the OpenAPI spec. The brand
+guide and the site copy are a draft on the marketing site, to merge when
+the switch goes on.
+
+A third review (Dec 10, of that batch) found nine defects, all fixed: the
+cap is checked again under a lock right before a payout's first send, so a
+cap set or lowered after planning holds (the intent is canceled and its
+commissions wait); a send counts in the month it went out (`sentMonth`),
+and a payout still waiting counts now, whatever month it was planned; a
+duplicate an operator had reversed keeps counting (`moneySeen`); saving
+the cap no longer resets the month's one email, and that email goes out
+only after the run commits; registering, replacing and disconnecting
+endpoints take one lock, and an account being left keeps its endpoints
+until the new connection has saved; the daily re-read pages through a
+whole group and ignores a surplus transfer already reversed in full.
+
+Still open from that review, all older than this feature: the direct
+executor's replay of an ambiguous POST relies on a local clock against
+Stripe's 24-hour key retention (it keeps a one-hour margin); a 403 that is
+not about the key is treated as "unknown" and ends with an operator, not an
+automatic release.
+
+Not run: a webhook delivery (the sandbox can't reach a local install), live
+mode, and a brand outside the US.
 
 ## Open decisions
 
