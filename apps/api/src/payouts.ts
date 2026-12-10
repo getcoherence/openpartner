@@ -248,6 +248,21 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
         .whereRaw(`"${TABLES.HostedFundingAllocation}"."commissionId" = "${TABLES.Commission}"."id"`)
         .whereNotIn('state', ['released', 'canceled']),
     );
+    if (!brandStripe) return;
+    // Nor one whose funded batch collected money nobody has disposed of
+    // yet (funding/reserve.ts has the same guard): paying it on another
+    // rail before the residual is refunded or credited pays it twice.
+    void qb.whereNotExists(
+      db({ ca: TABLES.HostedFundingAllocation })
+        .join({ cb: TABLES.HostedFundingBatch }, 'cb.id', 'ca.batchId')
+        .select(db.raw('1'))
+        .whereRaw(`"ca"."commissionId" = "${TABLES.Commission}"."id"`)
+        .where('ca.state', 'canceled')
+        .whereNot('cb.status', 'released')
+        .where((q) => {
+          void q.whereNull('cb.residualDisposition').orWhere('cb.residualDisposition', 'manual_payout');
+        }),
+    );
   };
 
   const groups = (await db(TABLES.Commission)

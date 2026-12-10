@@ -293,11 +293,23 @@ export async function executePayoutTransfers(
       const { stripe, connection } = await stripeForPayout(db, payout, instance);
       if (connection && !(await destinationStillPayable(db, stripe, payout))) {
         result.skipped += 1;
+        // To the back of the queue, like any payout passed over.
+        await db(TABLES.Payout)
+          .where({ id: payout.id })
+          .whereRaw(`("metadata"->>'transferState') = 'intent'`)
+          .update({ metadata: mergeMeta(db, { heldAt: now().toISOString(), heldReason: 'destination_unreadable' }) });
         continue;
       }
       await advanceIntent(db, stripe, payout, now(), result);
     } catch (err) {
       if (err instanceof PayerHeldError) {
+        if (err.reason === 'brand_stripe_switched_off') {
+          // Only an intent Stripe has never seen gets here. Abandoning it
+          // is free: its commissions go back to approved for whatever rail
+          // the brand is on next, and nothing is left for an operator.
+          await cancelIntent(db, payout, err.reason, result);
+          continue;
+        }
         (result.held ??= []).push({ payoutId: payout.id, reason: err.reason });
         await db(TABLES.Payout)
           .where({ id: payout.id })
@@ -670,7 +682,7 @@ async function finalizeTransfer(
           `[payouts] ALERT: intent ${payout.id} has failed to re-read transfer ${transfer.id} on ${attempts} attempts — the transfer exists but the ledger cannot be finalized; operator action required`,
         );
       } else {
-        console.error(`[payouts] intent ${payout.id}: could not re-read transfer ${transfer.id}`, err);
+        console.error(`[payouts] intent ${payout.id}: could not re-read transfer ${transfer.id}: ${message}`);
       }
       result.ambiguous.push(payout.id);
       return;

@@ -82,7 +82,7 @@ import {
   type PayoutRow,
 } from '@openpartner/db';
 import { stripe as defaultStripe } from './stripe.js';
-import { stripeForPayout } from './brand-stripe.js';
+import { redactStripeSecrets, stripeForPayout } from './brand-stripe.js';
 import {
   disposeIntent,
   listTransferGroup,
@@ -235,8 +235,8 @@ export async function applyRecoveryRequests(
       // Unexpected throw (DB down mid-apply, a bug): same path as a
       // retryable outcome — the underlying functions are idempotent and
       // fenced, so trying again is always safe.
-      const message = err instanceof Error ? err.message : String(err);
-      console.error(`[recovery] apply error on request ${request.id}`, err);
+      const message = redactStripeSecrets(err instanceof Error ? err.message : String(err));
+      console.error(`[recovery] apply error on request ${request.id}: ${message}`);
       await settleRetryable(db, request, token, `error:${message}`.slice(0, 500), result);
     }
   }

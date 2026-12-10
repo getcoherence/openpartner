@@ -390,6 +390,17 @@ readiness that only an event could set, key text reaching a payout's stored
 error, funding history blocking a connection forever, and an idempotency
 key that would replay a deleted account.
 
+A check of those fixes found five more, also fixed: a destination that
+can't be read no longer blocks the queue, an unsent payout is abandoned
+(not stranded) when the switch goes off, a read no longer out-ranks the
+event that re-enables an account, funding setup waits for the lock instead
+of dropping a mandate, and commissions whose funded batch holds an
+undecided residual stay off this rail.
+
+Not fixed, and to do before the switch is turned on for a brand: the daily
+re-read looks at each payout's recorded transfer, not its whole transfer
+group; the compliance-hold listing resolves the rail per tenant.
+
 Still open from that review, all older than this feature: the direct
 executor's replay of an ambiguous POST relies on a local clock against
 Stripe's 24-hour key retention (it keeps a one-hour margin); a 403 that is

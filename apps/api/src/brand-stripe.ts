@@ -249,8 +249,10 @@ export function redactStripeSecrets(text: string): string {
 
 /**
  * Store what Stripe itself just said about a partner's connected account.
- * An authenticated read is at least as fresh as any event, so it is
- * stamped as one and older events can't undo it. This is what makes a
+ * It takes no place in event ordering (`eventCreated` is left alone): an
+ * event from a brand's account is applied from a fresh read too, so there
+ * is no stale payload to out-rank, and a stamp here could shut out the
+ * very event that re-enables the account. This is what makes a
  * partner ready when the brand's Stripe isn't delivering events here.
  * `null` means Stripe says the account is gone.
  */
@@ -273,7 +275,7 @@ export async function recordAccountRead(
     .whereRaw(`("metadata"->'stripe'->>'accountId') = ?`, [accountId])
     .update({
       metadata: db.raw(`jsonb_set("metadata", '{stripe}', ("metadata"->'stripe') || ?::jsonb, true)`, [
-        JSON.stringify({ ...patch, eventCreated: Math.floor(Date.now() / 1000), updatedAt: new Date().toISOString() }),
+        JSON.stringify({ ...patch, updatedAt: new Date().toISOString() }),
       ]),
       updatedAt: new Date(),
     });
@@ -525,6 +527,13 @@ async function fundingInMotion(db: Knex, tenantId: string): Promise<boolean> {
     .whereNotIn('status', ['settled', 'settled_with_residual', 'released'])
     .first('id');
   if (batch) return true;
+  // A closed batch can still hold collected money nobody has refunded or
+  // credited. Until that is decided its commissions stay with funding.
+  const residual = await db(TABLES.HostedFundingBatch)
+    .where({ tenantId, status: 'settled_with_residual' })
+    .whereNull('residualDisposition')
+    .first('id');
+  if (residual) return true;
   const transfer = await db(TABLES.HostedFundingTransfer)
     .where({ tenantId })
     .whereIn('state', ['pending', 'posted', 'reconcile_required'])

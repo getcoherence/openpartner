@@ -628,13 +628,16 @@ describe.skipIf(skipIntegration)('pay with Stripe: guards found in review', () =
   });
 
   it('with the switch off: nothing new is sent, and a refused key can still be replaced for the same account', async () => {
-    const { payoutId } = await sentPayout();
+    const { payoutId, commissionId } = await sentPayout();
     await setBrandStripeSettings(db, { enabled: false }, 'ops@example.com');
     const f = fakeFor(KEY_A);
+    // An intent Stripe never saw is abandoned and its commission released,
+    // so nothing is left waiting on an operator.
     const off = await executePayoutTransfers(db, { tenantId: TENANT, stripe: instanceStripe().stripe });
-    expect(off.held).toEqual([{ payoutId, reason: 'brand_stripe_switched_off' }]);
+    expect(off.canceled).toEqual([{ payoutId, reason: 'brand_stripe_switched_off' }]);
     expect(f.create).not.toHaveBeenCalled();
-    expect((await payoutOf(payoutId)).metadata.transferState).toBe('intent');
+    expect((await payoutOf(payoutId)).metadata.transferState).toBe('canceled');
+    expect((await db(TABLES.Commission).where({ id: commissionId }).first()).payoutId).toBeNull();
 
     await connect(TENANT, KEY_A2);
     expect((await getBrandStripeConnection(db, TENANT))!.keyPreview).toBe('…rot8');
@@ -642,8 +645,9 @@ describe.skipIf(skipIntegration)('pay with Stripe: guards found in review', () =
     await expect(connect(OTHER, KEY_B)).rejects.toMatchObject({ code: 'not_offered' });
 
     await setBrandStripeSettings(db, { enabled: true }, 'ops@example.com');
+    const again = (await plan(TENANT)).payouts[0]!.payoutId;
     const on = await executePayoutTransfers(db, { tenantId: TENANT, stripe: instanceStripe().stripe });
-    expect(on.confirmed.map((c) => c.payoutId)).toEqual([payoutId]);
+    expect(on.confirmed.map((c) => c.payoutId)).toEqual([again]);
   });
 
   it('asks Stripe about the destination before a first transfer, and sends nothing to a restricted account', async () => {
@@ -667,7 +671,9 @@ describe.skipIf(skipIntegration)('pay with Stripe: guards found in review', () =
     const result = await executePayoutTransfers(db, { tenantId: TENANT, stripe: instanceStripe().stripe });
     expect(f.create).not.toHaveBeenCalled();
     expect(result.skipped).toBe(1);
-    expect((await payoutOf(payoutId)).metadata.transferState).toBe('intent');
+    expect((await db(TABLES.Payout).where({ id: payoutId }).first()).metadata).toMatchObject({
+      transferState: 'intent', heldReason: 'destination_unreadable',
+    });
     expect((await getBrandStripeConnection(db, TENANT))!.status).toBe('active');
   });
 

@@ -29,7 +29,7 @@ import { requireAdmin, requireAuth } from '../auth.js';
 import { requireStripe } from '../stripe.js';
 import { tenantOf } from '../tenancy.js';
 import { getTenantBillingState } from '../billing-plan.js';
-import { fundingEnabled, FUNDING_TERMS_VERSION, minorToMajorString, tryTenantPayoutLock } from '../funding/state.js';
+import { fundingEnabled, FUNDING_TERMS_VERSION, minorToMajorString, payoutLockKey } from '../funding/state.js';
 import { getFundingAuthorization } from '../funding/reserve.js';
 import { ulid } from 'ulid';
 
@@ -215,8 +215,11 @@ fundingRouter.post('/billing/funding/complete', requireAuth, requireAdmin, async
   // Under the tenant's payout lock, the one connecting a brand's own
   // Stripe takes, and re-checked inside it: of a funding setup and a
   // Stripe connection racing each other exactly one is recorded.
-  const refused = await db.transaction(async (trx): Promise<'busy' | 'brand_stripe_connected' | null> => {
-    if (!(await tryTenantPayoutLock(trx, tenantId))) return 'busy';
+  // The lock is WAITED for: Checkout has already succeeded, and answering
+  // "busy" would drop a mandate the admin just gave.
+  const refused = await db.transaction(async (trx): Promise<'brand_stripe_connected' | null> => {
+    const [classId, objId] = payoutLockKey(tenantId);
+    await trx.raw('select pg_advisory_xact_lock(?, ?)', [classId, objId]);
     if (await onboardingBrandStripe(trx, tenantId)) return 'brand_stripe_connected';
     await trx(TABLES.HostedFundingAuthorization).where({ tenantId }).del();
     await trx(TABLES.HostedFundingAuthorization).insert({
@@ -231,7 +234,6 @@ fundingRouter.post('/billing/funding/complete', requireAuth, requireAdmin, async
     });
     return null;
   });
-  if (refused === 'busy') return res.status(409).json({ error: 'busy', detail: 'A payout run is in progress. Try again in a moment.' });
   if (refused) {
     return res.status(409).json({ error: refused, detail: 'This brand pays partners from its own Stripe account. Disconnect it before setting up commission funding.' });
   }
