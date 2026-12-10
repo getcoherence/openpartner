@@ -81,9 +81,9 @@ intent ──preflight fails──▶ canceled   (nothing was ever sent to Strip
   *scheduling* choice and carries no correctness weight — see below.
 - **Past the window** the key may be pruned, so a re-POST would be a *new*
   transfer. Instead the executor pages `transfers.list({ transfer_group })` —
-  the payout id is the transfer group — and matches the
-  `openpartner_payout_id` metadata stamp. Found → finalize with the real
-  transfer.
+  the payout id is the transfer group — and weighs **every** transfer in
+  the group, whatever its metadata says: the stamp is mutable, the group is
+  not. Found → finalize with the real transfer.
 - **Found nothing → the intent is HELD, not re-armed** (round 6). This used to
   re-arm automatically, reasoning that the listing "proved" no transfer
   exists. It proves no such thing. `transfers.list` is read-after-write
@@ -130,6 +130,21 @@ intent ──preflight fails──▶ canceled   (nothing was ever sent to Strip
   intent closes, the payout stays `failed`, and its commissions stay claimed
   for an operator decision (an ALERT is logged). See *Disposing of a reversed
   payout* below — this is the one case with no automatic path back.
+- **What came back is recorded on the payout**, in `metadata.reversal`
+  (`transferId`, `transferAmountMinor`, `amountReversedMinor`), from
+  `transfer.updated` and `transfer.reversed`. It only grows: events arrive
+  out of order, and an older snapshot shows less. A **partial** reversal is
+  recorded and alerted but leaves a paid payout's status alone;
+  `transfer.reversed` fires for partial reversals too, so the handler reads
+  the amounts, not the event type. Before the payout is finalized, any
+  reversal, partial included, closes the intent as `failed`, as the
+  executor does when it re-reads a transfer. The handler adopts an
+  unstamped transfer only if it matches the amount, currency and
+  destination the intent froze. Refund clawbacks are capped by what the partner still
+  holds (docs/refund-clawback-netting.md).
+- **A settled payout's status is not rewritten by an update that shows no
+  reversal.** A snapshot taken before a reversal can be delivered after it,
+  and it must not turn `failed` back into `paid`.
 - Any attempt past the first **re-reads the transfer from Stripe** before
   finalizing. A retried idempotency key replays the response Stripe stored
   at creation time, so `reversed` in that body is stale by definition;
@@ -188,10 +203,11 @@ while any unaccounted transfer still holds money, and — if a reversal
 lands while you are mid-resolution — loses its fenced commit and asks
 you to re-verify (`review_moved`).
 
-**Disposing of a reversed payout.** When a transfer is reversed, the payout
-is `failed`, the intent is `confirmed`, and its commissions stay `approved`
-**and claimed** — deliberately, so nothing re-pays money that came back. They
-are invisible to the planner until an operator decides. Two dispositions:
+**Disposing of a reversed payout.** When a transfer is reversed *before the
+payout was finalized*, the payout is `failed`, the intent is `confirmed`,
+and its commissions stay `approved` **and claimed** — deliberately, so
+nothing re-pays money that came back. They are invisible to the planner
+until an operator decides. Two dispositions:
 
 - *The partner should still be paid* (the reversal was a mistake): release
   the claims with the SQL below; the next run plans a fresh intent.
@@ -200,6 +216,15 @@ are invisible to the planner until an operator decides. Two dispositions:
   in-flight interlock refuses) or record a `CommissionAdjustment`.
 
 Doing nothing is also a decision, and a safe one: the money is not moving.
+
+A transfer reversed *after* the payout was recorded paid is different, and
+is a known gap. The payout becomes `failed` but its commissions are already
+`paid`, and the claim release above deliberately skips paid commissions. So
+there is no supported way yet to pay that partner again: it needs an
+audited repayment disposition that keeps the paid history and creates a new
+payable entry. Until then, refund clawbacks on those commissions are not
+netted (the partner holds none of the money), and repaying is a manual
+payment outside the ledger plus a `CommissionAdjustment` to record it.
 The commissions simply sit out of the payable pool until someone acts.
 
 **Disposing of a HELD intent.** An intent that reconciled to "nothing found"

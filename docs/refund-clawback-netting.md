@@ -42,20 +42,40 @@ already came back, so netting it would recover it twice.
 **Per-commission cap (no double recovery).** For the clawback's paid
 commission *c*, the partner still holds
 
-    holds(c) = c.amount + Σ non-clawback adjustments(c) + Σ applied clawbacks(c)
+    holds(c) = ⌊c.amount × held(P)⌋ + Σ non-clawback adjustments(c) + Σ applied clawbacks(c)
+
+where *P* is the payout that paid *c* and `held(P)` is the share of it the
+partner still has (`payoutHeld`): `1 − reversed / transferred` wherever a
+reversed amount is recorded, otherwise 0 for a payout that is `failed` or
+`reversed` and 1 for any other. The floor is taken in integers
+(`heldCents`), so an exact fit is not lost to floating point. A partial reversal isn't tied to particular commissions, so it is
+spread evenly across the payout's commissions.
 
 Open clawbacks on *c* are netted whole, oldest first, while they fit under
-`holds(c)`. A full transfer reversal writes `transfer_reversed = −amount`
-(funding/webhook.ts `handleTransferReversed`), which drives `holds` to 0.
-A clawback recorded *before* such a reversal is therefore never netted.
-The partner returned everything, so the clawback is reported as
-unrecoverable, not deducted.
+`holds(c)`. A clawback recorded *before* a reversal is therefore never
+netted from money that came back: the partner returned it, so the clawback
+stays outstanding instead of being deducted a second time.
 
-**Lock order.** The planner takes `FOR UPDATE` on the clawbacks' paid
-commissions before it reads their adjustments. `applyRefund` and the
-funding reversal handler take that same lock before they write
-adjustments. So a `transfer_reversed` can't land between the cap read and
-the stamp.
+The two Connect rails record a reversal differently, and the cap reads both:
+
+- **Hosted funding** writes a `PayoutReversal` row per reversal and, once
+  the whole transfer is back, `transfer_reversed = −amount` on each
+  commission (funding/webhook.ts `handleTransferReversed`).
+- **Direct Connect** marks a fully reversed payout `failed` and keeps the
+  reversed amount in `Payout.metadata.reversal` (routes/stripe-webhook.ts).
+  It writes no adjustment, because an operator may still decide the partner
+  should be paid again (docs/direct-connect-payouts.md), and an adjustment
+  left behind would understate what they hold after that second payment. A
+  reversal recorded for a transfer the payout has since moved off is
+  ignored.
+
+**Lock order.** The planner takes `FOR UPDATE` on the payouts that paid the
+clawbacks' commissions, then on those commissions, before it reads their
+adjustments. Payouts first, because the reversal handlers and the
+executor's recovery paths lock a payout and then its commissions.
+`applyRefund` and the funding reversal handler take the commission lock
+before they write adjustments. So neither a `transfer_reversed` nor a
+recorded reversal can land between the cap read and the stamp.
 
 **Carry-over, never negative.** For a (partner, currency) group with gross
 *G* (Σ approved, unclaimed commissions) and nettable *K*:
@@ -118,12 +138,24 @@ compare-and-set, so invariant N holds from commit. The operator pays
   keptTransferId })` and `releaseIntentForRetry`. The stamps stay, and every
   Stripe-side check already compares against the frozen `amountMinor`,
   which now *is* the transfer amount.
-- **Paid, then fully reversed in Stripe.** The commissions stay `paid`, as
-  today (a documented gap on this rail). Once the operator disposes the
-  payout, its clawbacks are released and net again. The partner received
-  nothing from X, so the debt was never recovered.
+- **Paid, then fully reversed in Stripe.** The commissions stay `paid`
+  until an operator disposes the payout. Once they do, the clawbacks X had
+  netted are released and net again: the partner received nothing from X,
+  so that debt was never recovered. Meanwhile clawbacks on X's *own*
+  commissions are not netted, since the partner holds none of that money
+  (the cap above).
 - **Interlocks unchanged.** Adjustments never change status, and the
   claimed commissions are still held by the open intent.
+
+**Known limits of the cap.**
+
+- It is read when a payout is planned. A reversal of *P* that lands after
+  another payout has already frozen a deduction for one of *P*'s clawbacks
+  does not undo that deduction.
+- A payout failed by a partial reversal before amounts were recorded reads
+  as nothing held, until a later event for its transfer records the figure.
+- The funded rail's `PayoutReversal` ledger is not in the export, so a
+  partly reversed funded payout loses its cap on import.
 
 ## 4. Hosted funding: cannot net safely in this change
 

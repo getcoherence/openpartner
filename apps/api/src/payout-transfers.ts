@@ -48,6 +48,7 @@ import type { WebhookPayload } from './openapi/webhook-events.js';
 import { dispatchCommissionEvents } from './commission-events.js';
 import { nettedClawbackCents, nettingPayloadFields, releaseNettedClawbacks } from './clawback-netting.js';
 import { partnerPayoutHolds, type PayoutHold } from './sanctions-screening.js';
+import { connectAccountReady } from './payout-method.js';
 
 /** Stripe replays a key for ~24h; past that a re-POST is a NEW charge, so
  *  ambiguity has to be resolved by listing instead. Matches
@@ -440,11 +441,10 @@ async function preflight(
   // have left them: approved, unclaimed, and held by the next run.
   const hold = partner ? (await partnerPayoutHolds(db, payout.tenantId, [partner])).get(partner.id) : undefined;
   if (hold) return `compliance_hold:${hold.reason}`;
-  const stripeMeta = (partner?.metadata ?? {}) as { stripe?: { payoutsEnabled?: boolean } };
   if (
     !partner ||
     partner.stripeConnectAccountId !== meta.destinationAccountId ||
-    stripeMeta.stripe?.payoutsEnabled !== true
+    !connectAccountReady(partner)
   ) {
     return 'stripe_onboarding_incomplete';
   }
