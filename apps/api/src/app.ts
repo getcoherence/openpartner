@@ -15,6 +15,7 @@ import { stripeAppWebhookRouter } from './routes/stripe-app-webhook.js';
 import { paypalWebhookRouter } from './routes/paypal-webhook.js';
 import { brandStripeWebhookRouter } from './routes/brand-stripe-webhook.js';
 import { brandStripeRouter } from './routes/brand-stripe.js';
+import { brandStripeSandboxRouter, brandStripeSandboxWebhookRouter } from './routes/brand-stripe-sandbox.js';
 import { paypalRouter } from './routes/paypal.js';
 import { stripeAppCallbackRouter, stripeAppRouter } from './routes/stripe-app.js';
 import { identifyRouter } from './routes/identify.js';
@@ -231,6 +232,7 @@ export function createApp(options: { enableLogger?: boolean; logDestination?: De
   // A brand's own Stripe account (Pay with Stripe): raw body, tenant from
   // the connection in the URL.
   app.use(brandStripeWebhookRouter);
+  app.use(brandStripeSandboxWebhookRouter);
 
   // /import is a full-database bundle; 1 MB caps out around a few
   // hundred Click rows. Give it its own parser before the global one
@@ -346,6 +348,7 @@ export function createApp(options: { enableLogger?: boolean; logDestination?: De
   app.use(stripeAppRouter);
   app.use(payoutsRouter);
   app.use(paypalRouter);
+  app.use(brandStripeSandboxRouter);
   app.use(brandStripeRouter);
   app.use(recoveryRouter);
   app.use(commissionsRouter);

@@ -36,6 +36,7 @@ const OPEN_WRITES: Record<string, string> = {
   'POST /webhooks/stripe-app': 'signed by Stripe',
   'POST /webhooks/paypal/:connectionId': 'verified with PayPal',
   'POST /webhooks/brand-stripe/:connectionId/:kind': 'signed by Stripe with that connection’s secret',
+  'POST /webhooks/brand-stripe-sandbox/:id/:kind': 'signed by Stripe with that sandbox’s secret',
   'POST /install': 'first-run install, before any admin exists',
   'POST /install/resend': 'first-run install, before any admin exists',
   'POST /signup': 'public brand signup',

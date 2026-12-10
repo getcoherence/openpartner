@@ -6353,6 +6353,183 @@
           "disconnectedAt"
         ]
       },
+      "BrandStripeSandboxStatus": {
+        "type": "object",
+        "properties": {
+          "offered": {
+            "type": "boolean",
+            "description": "Pay with Stripe is available to this account."
+          },
+          "sandbox": {
+            "$ref": "#/components/schemas/BrandStripeSandbox"
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "level": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "level"
+              ]
+            },
+            "description": "The permissions the test key needs, the same as a live key."
+          }
+        },
+        "required": [
+          "offered",
+          "sandbox",
+          "permissions"
+        ]
+      },
+      "BrandStripeSandbox": {
+        "type": "object",
+        "properties": {
+          "connected": {
+            "type": "boolean",
+            "description": "A test key is saved."
+          },
+          "keyPreview": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key’s last 4 characters. The key is never returned."
+          },
+          "stripeAccountId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "country": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "defaultCurrency": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhooks": {
+            "type": "boolean",
+            "description": "OpenPartner registered its two webhook endpoints on your test account."
+          },
+          "webhookError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "testAccount": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "ready": {
+                "type": "boolean",
+                "description": "Stripe says the test account can be paid."
+              }
+            },
+            "required": [
+              "id",
+              "ready"
+            ],
+            "description": "The test connected account, once you have started one."
+          },
+          "testTransfer": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The transfer in your test data (`tr_…`). Null when Stripe refused it."
+              },
+              "amount": {
+                "type": "number"
+              },
+              "currency": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "pattern": "Z$"
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "What Stripe said when it refused the transfer."
+              }
+            },
+            "required": [
+              "id",
+              "amount",
+              "currency",
+              "at",
+              "error"
+            ],
+            "description": "The last test transfer."
+          },
+          "transferEventAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When Stripe delivered an event for the last test transfer to OpenPartner. Null: not yet.",
+            "pattern": "Z$"
+          },
+          "connectedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "pattern": "Z$"
+          }
+        },
+        "required": [
+          "connected",
+          "keyPreview",
+          "stripeAccountId",
+          "country",
+          "defaultCurrency",
+          "webhooks",
+          "webhookError",
+          "testAccount",
+          "testTransfer",
+          "transferEventAt",
+          "connectedAt"
+        ]
+      },
       "PaypalConnection": {
         "type": "object",
         "properties": {
@@ -16933,6 +17110,481 @@
           },
           "404": {
             "description": "`not_connected`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "`stripe_unreachable`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/config/brand-stripe/sandbox": {
+      "get": {
+        "operationId": "getBrandStripeSandbox",
+        "tags": [
+          "Payouts"
+        ],
+        "summary": "Your Stripe sandbox for payouts",
+        "description": "The test key connected for trying Pay with Stripe, and how far the test has got: webhook endpoints, the test partner account, the test transfer and whether Stripe delivered its event. The sandbox uses a test-mode key and test money. It never creates a payout, and nothing sent in it counts towards a fee or your monthly cap.\n\n**Access:** admin key only. Scoped keys get `403 forbidden`.",
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-openpartner-access": {
+          "kind": "admin",
+          "scopes": [],
+          "partner": false
+        },
+        "responses": {
+          "200": {
+            "description": "The sandbox as it now stands.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrandStripeSandboxStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`tenant_slug_missing`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthorized`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`, `forbidden_scope`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "connectBrandStripeSandbox",
+        "tags": [
+          "Payouts"
+        ],
+        "summary": "Connect a Stripe test key",
+        "description": "Saves a Stripe **test-mode restricted** key (`rk_test_…`), after Stripe has accepted it with the same permissions a live key needs. A live key is refused here (`422 live_key_refused`). The key is sealed at rest and never returned. The sandbox uses a test-mode key and test money. It never creates a payout, and nothing sent in it counts towards a fee or your monthly cap. OpenPartner Cloud only (`404 not_offered` elsewhere, and while the feature is not switched on for the platform).\n\n**Access:** admin key only. Scoped keys get `403 forbidden`.",
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-openpartner-access": {
+          "kind": "admin",
+          "scopes": [],
+          "partner": false
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "minLength": 12,
+                    "maxLength": 255,
+                    "description": "A Stripe **test-mode** restricted key (`rk_test_…`) for the brand’s own account."
+                  }
+                },
+                "required": [
+                  "key"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The sandbox as it now stands.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrandStripeSandboxStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_body`, `tenant_slug_missing`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthorized`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`, `forbidden_scope`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not_offered`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`full_key_refused`, `live_key_refused`, `not_a_restricted_key`, `invalid_key`, `missing_permission`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "`stripe_unreachable`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "disconnectBrandStripeSandbox",
+        "tags": [
+          "Payouts"
+        ],
+        "summary": "Disconnect the Stripe test key",
+        "description": "Deletes the test key, removes OpenPartner’s webhook endpoints from your test account and deletes the test partner account where Stripe allows it.\n\n**Access:** admin key only. Scoped keys get `403 forbidden`.",
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-openpartner-access": {
+          "kind": "admin",
+          "scopes": [],
+          "partner": false
+        },
+        "responses": {
+          "200": {
+            "description": "The sandbox as it now stands.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrandStripeSandboxStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`tenant_slug_missing`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthorized`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`, `forbidden_scope`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not_connected`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/config/brand-stripe/sandbox/test-account": {
+      "post": {
+        "operationId": "startBrandStripeSandboxAccount",
+        "tags": [
+          "Payouts"
+        ],
+        "summary": "Set up the test partner account",
+        "description": "Creates one test connected account under your Stripe test account, the same kind a partner gets, and returns Stripe’s onboarding link for it. Stripe accepts its test values there. Calling again returns a fresh link for the same account.\n\n**Access:** admin key only. Scoped keys get `403 forbidden`.",
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-openpartner-access": {
+          "kind": "admin",
+          "scopes": [],
+          "partner": false
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "returnUrl": {
+                    "type": "string",
+                    "format": "uri",
+                    "description": "Where Stripe sends the admin after onboarding the test account."
+                  },
+                  "refreshUrl": {
+                    "type": "string",
+                    "format": "uri",
+                    "description": "Where Stripe sends the admin if the link has expired."
+                  }
+                },
+                "required": [
+                  "returnUrl",
+                  "refreshUrl"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stripe’s onboarding link.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    },
+                    "expiresAt": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "url",
+                    "expiresAt"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_body`, `tenant_slug_missing`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthorized`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`, `forbidden_scope`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not_connected`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`invalid_key`, `stripe_refused`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "`stripe_unreachable`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/config/brand-stripe/sandbox/test-transfer": {
+      "post": {
+        "operationId": "sendBrandStripeSandboxTransfer",
+        "tags": [
+          "Payouts"
+        ],
+        "summary": "Send a test transfer",
+        "description": "Sends one test transfer of 1 unit of your account’s default currency from your Stripe test balance to the test partner account. The amount and the destination are fixed. If Stripe refuses it (no test funds, or the test account is not ready), the answer is still `200` and `testTransfer.error` says why. `transferEventAt` is set once Stripe delivers the transfer’s event.\n\n**Access:** admin key only. Scoped keys get `403 forbidden`.",
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-openpartner-access": {
+          "kind": "admin",
+          "scopes": [],
+          "partner": false
+        },
+        "responses": {
+          "200": {
+            "description": "The sandbox as it now stands.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrandStripeSandboxStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`tenant_slug_missing`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthorized`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`, `forbidden_scope`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not_connected`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`no_test_account`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`invalid_key`",
             "content": {
               "application/json": {
                 "schema": {

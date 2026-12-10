@@ -1664,6 +1664,36 @@ export interface BrandStripeConnectionRow {
   updatedAt: Date;
 }
 
+/** A hosted brand's TEST-mode Stripe key and what a test run showed
+ *  (migration 20261211120000). Nothing that pays a payout reads it. */
+export interface BrandStripeSandboxRow {
+  id: string;
+  tenantId: string;
+  keyEnc: string;
+  keyPreview: string;
+  stripeAccountId: string;
+  country: string | null;
+  defaultCurrency: string | null;
+  accountEndpointId: string | null;
+  accountEndpointSecretEnc: string | null;
+  connectEndpointId: string | null;
+  connectEndpointSecretEnc: string | null;
+  webhookError: string | null;
+  /** The test connected account the admin onboards. */
+  testAccountId: string | null;
+  testAccountReady: boolean;
+  testTransferId: string | null;
+  testTransferAt: Date | null;
+  testTransferError: string | null;
+  /** Stripe delivered an event for the last test transfer. */
+  transferEventAt: Date | null;
+  /** Stripe delivered account.updated for the test account. */
+  accountEventAt: Date | null;
+  connectedByAdminId: string | null;
+  connectedAt: Date;
+  updatedAt: Date;
+}
+
 export interface PaypalConnectionRow {
   id: string;
   tenantId: string;

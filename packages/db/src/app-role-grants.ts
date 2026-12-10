@@ -102,6 +102,7 @@ export const RESTRICTED_GRANTS: ReadonlyArray<{ table: string; grant: string }> 
   { table: 'HostedBillingProfile', grant: 'select, insert, update' },
   { table: 'PaypalConnection', grant: 'select, insert, update' },
   { table: 'BrandStripeConnection', grant: 'select, insert, update' },
+  { table: 'BrandStripeSandbox', grant: 'select, insert, update, delete' },
   { table: 'PaypalPayoutBatch', grant: 'select, insert, update' },
   // PayPal payments as conversions (paypal-payments.ts): the log is
   // appended and pruned on the privileged pool; subscriptions are a cache

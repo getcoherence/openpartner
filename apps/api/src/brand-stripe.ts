@@ -531,6 +531,9 @@ export type BrandStripeErrorCode =
   | 'full_key_refused'
   | 'not_a_restricted_key'
   | 'test_key_refused'
+  | 'live_key_refused'
+  | 'no_test_account'
+  | 'stripe_refused'
   | 'invalid_key'
   | 'missing_permission'
   | 'platform_account_refused'
@@ -740,7 +743,9 @@ async function recoveryOutstanding(db: Knex, tenantId: string): Promise<boolean>
   return !!row;
 }
 
-async function verifyKey(client: Stripe): Promise<{ id: string; country: string | null; currency: string | null }> {
+/** Exported for the sandbox (brand-stripe-sandbox.ts), which holds a test
+ *  key to the same permissions. */
+export async function verifyKey(client: Stripe): Promise<{ id: string; country: string | null; currency: string | null }> {
   let account: Stripe.Account;
   try {
     account = await client.accounts.retrieveCurrent();
@@ -873,7 +878,7 @@ export async function connectBrandStripe(
   }
   const livemode = key.startsWith('rk_live_');
   if (!livemode && process.env.NODE_ENV === 'production') {
-    throw new BrandStripeError('test_key_refused', 'That is a test-mode key. Create the key in live mode.');
+    throw new BrandStripeError('test_key_refused', 'That is a test-mode key. Create the key in live mode, or use the Sandbox for a test key.');
   }
   if (!(await tryTenantPayoutLock(db, tenantId))) {
     throw new BrandStripeError('busy', 'A payout run is in progress. Try again in a moment.');

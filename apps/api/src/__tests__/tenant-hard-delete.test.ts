@@ -260,6 +260,13 @@ async function seedEverything(tenantId: string): Promise<void> {
     stripeAccountId: `acct_${short()}`,
     livemode: false,
   });
+  await db(TABLES.BrandStripeSandbox).insert({
+    id: u(),
+    tenantId,
+    keyEnc: 'enc',
+    keyPreview: '…test',
+    stripeAccountId: `acct_${short()}`,
+  });
   const paypalConnectionId = u();
   await db(TABLES.PaypalConnection).insert({
     id: paypalConnectionId,
