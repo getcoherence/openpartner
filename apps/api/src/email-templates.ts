@@ -270,6 +270,35 @@ const PAYPAL_ITEM_OUTCOME: Record<string, string> = {
   not_sent: 'not sent',
 };
 
+/** Brand admins: Pay with Stripe (brand-stripe.ts) stopped sending.
+ *  `key_refused`: Stripe no longer accepts the key. `cap_reached`: the
+ *  monthly cap held payouts back. */
+export function brandStripeAttentionEmail(opts: {
+  brandName: string | null;
+  kind: 'key_refused' | 'cap_reached';
+  /** key_refused: what Stripe said. cap_reached: the cap, formatted. */
+  detail: string | null;
+  settingsUrl: string;
+}): EmailTemplate {
+  const subject =
+    opts.kind === 'key_refused' ? 'Stripe payouts are paused: your Stripe key was refused' : 'Stripe payouts held: monthly cap reached';
+  const body =
+    opts.kind === 'key_refused'
+      ? [
+          `Stripe refused the restricted key OpenPartner uses to pay your partners from your Stripe account, so those payouts are paused.`,
+          ...(opts.detail ? [``, `Stripe said: ${opts.detail}`] : []),
+          ``,
+          `Nothing was lost and nothing is paid twice: payouts already started wait, and resume when you save a new key for the same Stripe account. Create one in Stripe (Developers, API keys, Create restricted key) with the permissions listed in Settings, then paste it there.`,
+        ]
+      : [
+          `Payouts to your partners from your Stripe account reached the monthly cap you set${opts.detail ? ` (${opts.detail})` : ''}, so some were not sent.`,
+          ``,
+          `They stay approved and go out with the first run next month. To send them sooner, raise or remove the cap in Settings and run payouts again.`,
+        ];
+  const text = [brandTeamGreeting(opts.brandName), ``, ...body, ``, `Pay with Stripe settings:`, ``, opts.settingsUrl].join('\n');
+  return { subject, text, html: wrap(text, opts.settingsUrl, 'Open settings') };
+}
+
 /** Brand admins: a PayPal Payouts batch needs a look (paypal-payouts.ts):
  *  items that didn't go through or wait to be claimed, a batch PayPal
  *  refused, or one OpenPartner can't settle on its own. */

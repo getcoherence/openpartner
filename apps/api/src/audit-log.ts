@@ -113,6 +113,7 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   'PUT /config/brand-stripe': 'Connected Stripe for payouts',
   'DELETE /config/brand-stripe': 'Disconnected Stripe for payouts',
   'POST /config/brand-stripe/confirm-balance': 'Confirmed the Stripe payout balance',
+  'PUT /config/brand-stripe/cap': 'Changed the monthly cap on Stripe payouts',
   'POST /config/paypal': 'Connected a PayPal app',
   'DELETE /config/paypal/:environment': 'Disconnected a PayPal app',
   'POST /config/paypal/:environment/activate': 'Switched the PayPal environment',

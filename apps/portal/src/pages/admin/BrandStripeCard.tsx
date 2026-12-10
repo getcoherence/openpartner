@@ -21,6 +21,8 @@ export interface BrandStripeStatus {
     webhookError: string | null;
     balanceConfirmed: boolean;
     openPayouts: number;
+    monthlyCap: number | null;
+    sentThisMonth: number;
     lastError: string | null;
     connectedAt: string | null;
     verifiedAt: string | null;
@@ -149,7 +151,7 @@ export function BrandStripeCard() {
                 once they finish.
               </Note>
             )}
-            {!conn.webhooks && (
+            {!conn.webhooks && conn.webhookError && (
               <Note tone="warn">
                 <span title={conn.webhookError ?? undefined}>
                   Stripe isn’t sending events here. Reversals are picked up by a daily check instead.
@@ -175,6 +177,7 @@ export function BrandStripeCard() {
           )}
 
           {conn.status === 'active' && <Balance />}
+          {conn.defaultCurrency && <Cap conn={conn} onSaved={set} />}
           <KeyForm label="Replace key" collapsed onSaved={set} />
           <Note>
             The Transfers permission also lets this key pay your Stripe balance out to your own bank. A payout to a
@@ -205,6 +208,50 @@ function Balance() {
           </div>
         );
       })}
+    </Box>
+  );
+}
+
+/** Optional monthly cap, in the account's default currency. */
+function Cap({ conn, onSaved }: { conn: BrandStripeStatus['connection']; onSaved: (s: BrandStripeStatus) => void }) {
+  const currency = conn.defaultCurrency ?? 'USD';
+  const [value, setValue] = useState(conn.monthlyCap == null ? '' : String(conn.monthlyCap));
+  const parsed = value.trim() === '' ? null : Number(value);
+  const valid = parsed === null || (Number.isFinite(parsed) && parsed > 0);
+  const changed = parsed !== conn.monthlyCap;
+  const save = useMutation({
+    mutationFn: () => api<BrandStripeStatus>('/config/brand-stripe/cap', { method: 'PUT', body: { monthlyCap: parsed } }),
+    onSuccess: onSaved,
+  });
+  const fmt = (n: number) => new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(n);
+  return (
+    <Box>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (valid && changed) save.mutate();
+        }}
+        style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}
+      >
+        <label style={{ fontSize: 13, fontWeight: 600 }}>
+          Monthly cap ({currency})
+          <Input
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            inputMode="decimal"
+            placeholder="No cap"
+            aria-invalid={!valid}
+            style={{ display: 'block', marginTop: 6, width: 160 }}
+          />
+        </label>
+        <Button size="sm" variant="secondary" type="submit" disabled={!valid || !changed || save.isPending}>
+          Save
+        </Button>
+        <span style={{ fontSize: 12.5, color: theme.textMuted, paddingBottom: 7 }}>
+          {fmt(conn.sentThisMonth)} sent this month{conn.monthlyCap != null ? ` of ${fmt(conn.monthlyCap)}` : ''}
+        </span>
+      </form>
+      <ErrorBanner error={save.error} />
     </Box>
   );
 }

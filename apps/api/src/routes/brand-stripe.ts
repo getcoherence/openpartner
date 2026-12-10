@@ -6,6 +6,7 @@
  *   GET    /config/brand-stripe                  status; never the key
  *   PUT    /config/brand-stripe                  verify and store a key
  *   POST   /config/brand-stripe/confirm-balance  the brand holds funds back
+ *   PUT    /config/brand-stripe/cap              monthly cap, or none
  *   GET    /config/brand-stripe/balance          available vs. planned
  *   DELETE /config/brand-stripe                  disconnect
  *
@@ -18,7 +19,7 @@ import type { Knex } from 'knex';
 import { z } from '../zod.js';
 import { requireAdmin, requireAuth } from '../auth.js';
 import { db as privilegedDb } from '../db.js';
-import { tenantOf } from '../tenancy.js';
+import { afterCommit, tenantOf } from '../tenancy.js';
 import {
   BRAND_STRIPE_PERMISSIONS,
   BrandStripeError,
@@ -26,6 +27,8 @@ import {
   brandStripeCountries,
   brandStripeOffered,
   brandStripeView,
+  ensureBrandStripeEndpoints,
+  setBrandStripeCap,
   confirmBrandStripeBalance,
   connectBrandStripe,
   disconnectBrandStripe,
@@ -37,6 +40,15 @@ export const brandStripeRouter = Router();
 
 export const connectBrandStripeSchema = z.object({
   key: z.string().trim().min(12).max(255).describe('A Stripe restricted key (`rk_live_…`) for the brand’s own account.'),
+});
+
+export const brandStripeCapSchema = z.object({
+  monthlyCap: z
+    .number()
+    .positive()
+    .max(100_000_000)
+    .nullable()
+    .describe('The most to send partners from your Stripe account in one calendar month (UTC), in the account’s default currency. `null` removes the cap.'),
 });
 
 function refuse(res: Response, err: unknown) {
@@ -77,6 +89,8 @@ brandStripeRouter.put('/config/brand-stripe', requireAuth, requireAdmin, async (
   try {
     const adminId = req.principal?.role === 'admin' && req.principal.source === 'session' ? req.principal.adminId : null;
     await connectBrandStripe(db as Knex.Transaction, privilegedDb, tenantId, { key: body.data.key, adminId });
+    // Stripe is told about endpoints only once the connection is saved.
+    afterCommit(req, 'brand-stripe endpoints', () => ensureBrandStripeEndpoints(privilegedDb, tenantId));
     res.setHeader('Cache-Control', 'no-store');
     res.json(await status(db, tenantId));
   } catch (err) {
@@ -88,6 +102,18 @@ brandStripeRouter.post('/config/brand-stripe/confirm-balance', requireAuth, requ
   const { db, tenantId } = tenantOf(req);
   try {
     await confirmBrandStripeBalance(db, tenantId);
+    res.json(await status(db, tenantId));
+  } catch (err) {
+    return refuse(res, err);
+  }
+});
+
+brandStripeRouter.put('/config/brand-stripe/cap', requireAuth, requireAdmin, async (req, res) => {
+  const { db, tenantId } = tenantOf(req);
+  const body = brandStripeCapSchema.safeParse(req.body);
+  if (!body.success) return res.status(400).json({ error: 'invalid_body', detail: body.error.flatten() });
+  try {
+    await setBrandStripeCap(db, tenantId, body.data.monthlyCap);
     res.json(await status(db, tenantId));
   } catch (err) {
     return refuse(res, err);

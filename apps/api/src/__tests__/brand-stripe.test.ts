@@ -9,6 +9,8 @@
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import Stripe from 'stripe';
+import { resolvePayoutMethod } from '../payout-method.js';
+import { __setMailerForTests } from '../mailer.js';
 import request from 'supertest';
 import { ulid } from 'ulid';
 import { TABLES, DEFAULT_TENANT_ID, type BrandStripeConnectionRow } from '@openpartner/db';
@@ -23,9 +25,13 @@ import {
   __setPlatformAccountLookupForTests,
   __setBrandStripeClientFactoryForTests,
   brandStripeReaches,
+  brandStripeSentThisMonth,
   brandStripeView,
+  partnerOnBrandRail,
   confirmBrandStripeBalance,
   connectBrandStripe,
+  ensureBrandStripeEndpoints,
+  setBrandStripeCap,
   disconnectBrandStripe,
   getBrandStripeConnection,
   openEndpointSecret,
@@ -82,6 +88,7 @@ interface Fake {
 }
 
 const fakes = new Map<string, Fake>();
+const sent: Array<{ to: string; subject: string; text: string }> = [];
 
 function credentialError(status = 401): Error {
   return Object.assign(new Error('Invalid API Key provided: rk_' + 'test_AAAAAAAAAAAAAAAAAAAAaaaa'), {
@@ -202,8 +209,12 @@ async function seedApproved(tenantId: string, partnerId: string, amount = '40.00
   return id;
 }
 
-const connect = (tenantId: string, key: string) =>
-  db.transaction((trx) => connectBrandStripe(trx, db, tenantId, { key }));
+/** As the route does it: save, then (once committed) register endpoints. */
+const connect = async (tenantId: string, key: string) => {
+  await db.transaction((trx) => connectBrandStripe(trx, db, tenantId, { key }));
+  await ensureBrandStripeEndpoints(db, tenantId);
+  return brandStripeView(db, tenantId);
+};
 const plan = (tenantId: string) => db.transaction((trx) => runPayouts(trx, tenantId));
 
 async function connectAndConfirm(tenantId: string, key: string): Promise<BrandStripeConnectionRow> {
@@ -221,7 +232,7 @@ const payoutOf = async (id: string) =>
 const TABLES_TO_CLEAN = [
   TABLES.CommissionAdjustment, TABLES.Commission, TABLES.Attribution, TABLES.Event, TABLES.Click,
   TABLES.OperatorRecoveryRequest, TABLES.Payout, TABLES.Program, TABLES.Partner, TABLES.HostedFundingAuthorization,
-  TABLES.BrandStripeConnection,
+  TABLES.BrandStripeConnection, TABLES.Admin,
 ];
 
 async function clean() {
@@ -250,6 +261,12 @@ beforeEach(async () => {
   __resetBrandStripeForTests();
   __setBrandStripeClientFactoryForTests((key) => fakeFor(key).stripe);
   __setPlatformAccountLookupForTests(async () => 'acct_openpartner_platform');
+  sent.length = 0;
+  __setMailerForTests({
+    async send(_ctx, msg) {
+      sent.push({ to: msg.to, subject: msg.subject, text: msg.text });
+    },
+  });
   await db(TABLES.Tenant).where({ id: TENANT }).update({ ...hosted, payoutRailPreference: 'auto' });
   await setBrandStripeSettings(db, { enabled: true }, 'ops@example.com');
 });
@@ -262,6 +279,7 @@ afterAll(async () => {
   await db(TABLES.PlatformSetting).where({ key: 'brandStripePayouts' }).del();
   __setBrandStripeClientFactoryForTests(null);
   __setPlatformAccountLookupForTests(null);
+  __setMailerForTests(null);
   process.env.OPENPARTNER_MODE = envBefore.mode;
   process.env.NODE_ENV = envBefore.node;
   process.env.PORTAL_URL = envBefore.portal;
@@ -727,6 +745,135 @@ describe.skipIf(skipIntegration)('pay with Stripe: guards found in review', () =
       if (before === undefined) delete process.env.HOSTED_FUNDING_ENABLED;
       else process.env.HOSTED_FUNDING_ENABLED = before;
     }
+  });
+});
+
+describe.skipIf(skipIntegration)('pay with Stripe: cap, alerts and cleanup', () => {
+  async function seedAdmin(tenantId: string, email: string, extra: Record<string, unknown> = {}) {
+    await db(TABLES.Admin).insert({ id: ulid(), tenantId, email, name: 'A', role: 'admin', activatedAt: new Date(), ...extra });
+  }
+
+  it('emails the brand’s admins once when Stripe refuses the key, with no key text in it', async () => {
+    await seedAdmin(TENANT, 'owner@example.com');
+    await seedAdmin(TENANT, 'viewer@example.com', { role: 'viewer' });
+    await seedAdmin(TENANT, 'gone@example.com', { revokedAt: new Date() });
+    await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    await seedApproved(TENANT, partner.id);
+    await plan(TENANT);
+    const f = fakeFor(KEY_A);
+    f.fail = credentialError(401);
+    f.failOnly = 'transfers.create';
+    await executePayoutTransfers(db, { tenantId: TENANT, stripe: instanceStripe().stripe });
+    await executePayoutTransfers(db, { tenantId: TENANT, stripe: instanceStripe().stripe });
+    expect(sent.map((m) => m.to)).toEqual(['owner@example.com']);
+    expect(sent[0]!.subject).toContain('key was refused');
+    expect(sent[0]!.text).toContain('/admin/settings#stripe-payouts');
+    expect(sent[0]!.text).not.toContain('AAAAAAAA');
+  });
+
+  it('holds what would pass the monthly cap, still sends what fits, and tells the admins once', async () => {
+    await seedAdmin(TENANT, 'owner@example.com');
+    await connectAndConfirm(TENANT, KEY_A);
+    const view = await setBrandStripeCap(db, TENANT, 50);
+    expect(view).toMatchObject({ monthlyCap: 50, sentThisMonth: 0 });
+    const big = await seedPartner(TENANT, 'acct_brand_a');
+    const small = await seedPartner(TENANT, 'acct_brand_a');
+    const bigCommission = await seedApproved(TENANT, big.id, '40.00');
+    await seedApproved(TENANT, small.id, '30.00');
+
+    const run = await plan(TENANT);
+    // One of the two fits under 50; the other waits, untouched.
+    expect(run.payouts).toHaveLength(1);
+    expect(run.heldForCap).toHaveLength(1);
+    const heldPartner = run.heldForCap![0]!.partnerId;
+    const heldCommission = await db(TABLES.Commission).where({ tenantId: TENANT, partnerId: heldPartner }).first();
+    expect(heldCommission).toMatchObject({ status: 'approved', payoutId: null });
+    expect(bigCommission).toBeTruthy();
+
+    // A second run the same month holds it again and sends no second email.
+    expect((await plan(TENANT)).heldForCap).toHaveLength(1);
+    expect(sent.filter((m) => m.subject.includes('monthly cap'))).toHaveLength(1);
+
+    // Raising the cap lets it go.
+    await setBrandStripeCap(db, TENANT, null);
+    const after = await plan(TENANT);
+    expect(after.payouts).toMatchObject([{ partnerId: heldPartner, method: 'stripe_connect' }]);
+    expect(after.heldForCap).toBeUndefined();
+  });
+
+  it('counts a payout Stripe may have seen against the cap, and not one abandoned before it', async () => {
+    const conn = await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    await seedApproved(TENANT, partner.id, '40.00');
+    const payoutId = (await plan(TENANT)).payouts[0]!.payoutId;
+    expect(await brandStripeSentThisMonth(db, conn)).toBe(4000);
+    await setBrandStripeSettings(db, { enabled: false }, 'ops@example.com');
+    await executePayoutTransfers(db, { tenantId: TENANT, stripe: instanceStripe().stripe });
+    expect((await payoutOf(payoutId)).metadata.transferState).toBe('canceled');
+    expect(await brandStripeSentThisMonth(db, conn)).toBe(0);
+  });
+
+  it('sets and clears the cap over the API, and refuses nonsense', async () => {
+    await connect(TENANT, KEY_A);
+    const set = await request(app).put('/config/brand-stripe/cap').set(admin).send({ monthlyCap: 2500.5 }).expect(200);
+    expect(set.body.connection.monthlyCap).toBe(2500.5);
+    await request(app).put('/config/brand-stripe/cap').set(admin).send({ monthlyCap: -1 }).expect(400);
+    const cleared = await request(app).put('/config/brand-stripe/cap').set(admin).send({ monthlyCap: null }).expect(200);
+    expect(cleared.body.connection.monthlyCap).toBeNull();
+  });
+
+  it('registers endpoints only after the connection is saved, and a failed save leaves none in Stripe', async () => {
+    const f = fakeFor(KEY_A);
+    const endpoints = f.stripe.webhookEndpoints.create as ReturnType<typeof vi.fn>;
+    await expect(
+      db.transaction(async (trx) => {
+        await connectBrandStripe(trx, db, TENANT, { key: KEY_A });
+        throw new Error('the request failed after the save');
+      }),
+    ).rejects.toThrow('the request failed');
+    expect(endpoints).not.toHaveBeenCalled();
+    expect(await getBrandStripeConnection(db, TENANT)).toBeNull();
+
+    // Over the route: saved, then registered, and the response shows them.
+    const res = await request(app).put('/config/brand-stripe').set(admin).send({ key: KEY_A }).expect(200);
+    expect(endpoints).toHaveBeenCalledTimes(2);
+    expect(res.body.connection.connected).toBe(true);
+    expect((await getBrandStripeConnection(db, TENANT))!.connectEndpointId).toBeTruthy();
+    // Nothing to do a second time.
+    await ensureBrandStripeEndpoints(db, TENANT);
+    expect(endpoints).toHaveBeenCalledTimes(2);
+  });
+
+  it('the daily job registers endpoints a connection never got', async () => {
+    await db.transaction((trx) => connectBrandStripe(trx, db, TENANT, { key: KEY_A }));
+    expect((await getBrandStripeConnection(db, TENANT))!.accountEndpointId).toBeNull();
+    await sweepBrandStripeTransfers();
+    expect((await getBrandStripeConnection(db, TENANT))!.accountEndpointId).toBeTruthy();
+  });
+
+  it('the daily re-read raises the alarm for a second transfer in a settled payout’s group', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    await seedApproved(TENANT, partner.id);
+    const payoutId = (await plan(TENANT)).payouts[0]!.payoutId;
+    await executePayoutTransfers(db, { tenantId: TENANT, stripe: instanceStripe().stripe });
+    const f = fakeFor(KEY_A);
+    expect(await sweepBrandStripeTransfers()).toMatchObject({ checked: 1, orphans: 0, changed: 0 });
+    // A POST that landed late: same group, a transfer the payout doesn't record.
+    f.transfers.push({ ...f.transfers[0]!, id: 'tr_late_duplicate' });
+    expect(await sweepBrandStripeTransfers()).toMatchObject({ checked: 1, orphans: 1 });
+    expect((await payoutOf(payoutId)).status).toBe('paid');
+  });
+
+  it('the rule the hold listing and the planner share: only an account the brand’s Stripe can pay counts as Stripe', () => {
+    const brand = { stripeAccountId: 'acct_brand_a', country: 'US' };
+    const partner = (stripe: Record<string, unknown>) => ({ stripeConnectAccountId: 'acct_p', metadata: { stripe: { accountId: 'acct_p', ...stripe } } });
+    const via = (p: ReturnType<typeof partner>) => resolvePayoutMethod('auto', partnerOnBrandRail(p, brand));
+    expect(via(partner({ sourceAccountId: 'acct_brand_a', country: 'GB' }))).toBe('stripe_connect');
+    expect(via(partner({ sourceAccountId: 'acct_brand_a', country: 'IN' }))).toBe('manual');
+    expect(via(partner({}))).toBe('manual'); // an account from before the brand connected
+    expect(resolvePayoutMethod('auto', partnerOnBrandRail(partner({}), null))).toBe('stripe_connect'); // no brand rail: unchanged
   });
 });
 

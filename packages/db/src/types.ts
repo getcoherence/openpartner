@@ -1649,6 +1649,11 @@ export interface BrandStripeConnectionRow {
   /** The admin confirmed funds are held back in Stripe; null = payouts
    *  not yet switched on. */
   balanceConfirmedAt: Date | null;
+  /** Most sent in a calendar month (UTC), default currency, Stripe's
+   *  integer form. pg returns bigint as a string. Null: no cap. */
+  monthlyCapMinor: string | number | null;
+  /** Month (YYYY-MM) the admins were last told the cap held payouts. */
+  capNotifiedFor: string | null;
   status: BrandStripeConnectionStatus;
   lastError: string | null;
   lastErrorAt: Date | null;

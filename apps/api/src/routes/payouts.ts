@@ -150,6 +150,7 @@ async function withPartnerNames(db: Knex, tenantId: string, result: Omit<PayoutR
         ...result.skippedUnfunded,
         ...result.heldForClawback,
         ...result.heldForCompliance,
+        ...(result.heldForCap ?? []),
       ].map((r) => r.partnerId),
     ),
   ];
@@ -167,6 +168,7 @@ async function withPartnerNames(db: Knex, tenantId: string, result: Omit<PayoutR
     skippedUnfunded: named(result.skippedUnfunded),
     heldForClawback: named(result.heldForClawback),
     heldForCompliance: named(result.heldForCompliance),
+    ...(result.heldForCap ? { heldForCap: named(result.heldForCap) } : {}),
   };
 }
 

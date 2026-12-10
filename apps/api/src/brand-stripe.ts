@@ -27,14 +27,21 @@ import { ulid } from 'ulid';
 import {
   TABLES,
   type BrandStripeConnectionRow,
+  type AdminRow,
   type PartnerRow,
   type PayoutRow,
+  type TenantRow,
   type PlatformSettingRow,
 } from '@openpartner/db';
 import { openBound, sealBound } from './crypto.js';
 import { db as privilegedDb } from './db.js';
 import { getMode, stripe as platformStripe } from './stripe.js';
 import { tryTenantPayoutLock } from './funding/state.js';
+import { resolveBrandName } from './brand-name.js';
+import { brandStripeAttentionEmail } from './email-templates.js';
+import { getMailer } from './mailer.js';
+import { getPortalBaseUrl } from './portal-url.js';
+import { fromStripeMinor, toStripeMinor } from './stripe-amounts.js';
 
 // ---------- Ops switch ------------------------------------------------------
 
@@ -329,8 +336,118 @@ export async function markBrandStripeInvalid(
     .update({ status: 'invalid', lastError: sanitizeStripeError(err), lastErrorAt: new Date(), updatedAt: new Date() });
   if (updated > 0) {
     console.error(`[brand-stripe] ALERT: Stripe refused the key for tenant ${conn.tenantId} (connection ${conn.id}); payouts held until it is replaced`);
+    // Once per refusal: only the pass that flipped the status gets here.
+    await alertBrandStripeAdmins(platformDb, conn.tenantId, 'key_refused', sanitizeStripeError(err));
   }
   return updated > 0;
+}
+
+/** Email the brand's active full admins. A mail failure is logged and
+ *  never undoes what the caller did. */
+async function alertBrandStripeAdmins(
+  db: Knex,
+  tenantId: string,
+  kind: 'key_refused' | 'cap_reached',
+  detail: string | null,
+): Promise<void> {
+  try {
+    const tenant = (await db<TenantRow>(TABLES.Tenant).where({ id: tenantId }).first()) as TenantRow | undefined;
+    const admins = (await db<AdminRow>(TABLES.Admin)
+      .where({ tenantId, role: 'admin' })
+      .whereNotNull('activatedAt')
+      .whereNull('revokedAt')
+      .select('id', 'email')) as Array<Pick<AdminRow, 'id' | 'email'>>;
+    if (admins.length === 0) return;
+    const tmpl = brandStripeAttentionEmail({
+      brandName: await resolveBrandName(db, tenantId),
+      kind,
+      detail,
+      settingsUrl: `${getPortalBaseUrl(tenant ? { slug: tenant.slug, customDomain: tenant.customDomain } : null)}/admin/settings#stripe-payouts`,
+    });
+    for (const admin of admins) {
+      try {
+        await getMailer().send(
+          { db, tenantId },
+          { to: admin.email, subject: tmpl.subject, text: tmpl.text, html: tmpl.html, tag: 'brand_stripe', metadata: { purpose: 'brand_stripe', kind, adminId: admin.id } },
+        );
+      } catch (err) {
+        console.error('[brand-stripe] admin alert failed', { tenantId, adminId: admin.id, err: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  } catch (err) {
+    console.error('[brand-stripe] admin alert failed', { tenantId, err: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+// ---------- Monthly cap -----------------------------------------------------
+//
+// A guard against our own mistakes, not against an attacker
+// (docs/brand-stripe-payouts.md, Security). In the account's default
+// currency only: a cap can't be compared across currencies without a rate,
+// and that is the currency nearly all of a brand's payouts are in.
+
+function monthKey(now: Date): string {
+  return now.toISOString().slice(0, 7);
+}
+
+/** What this account has sent, or may still send, to partners this
+ *  calendar month (UTC) in its default currency, in Stripe's integer form.
+ *  A payout abandoned before Stripe saw it doesn't count; one that was
+ *  sent and later reversed does. */
+export async function brandStripeSentThisMonth(
+  db: Knex,
+  conn: Pick<BrandStripeConnectionRow, 'tenantId' | 'stripeAccountId' | 'defaultCurrency'>,
+  now: Date = new Date(),
+): Promise<number> {
+  if (!conn.defaultCurrency) return 0;
+  const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  const [row] = (await db(TABLES.Payout)
+    .where({ tenantId: conn.tenantId })
+    .where('createdAt', '>=', from)
+    .whereRaw(`("metadata"->'payer'->>'accountId') = ?`, [conn.stripeAccountId])
+    .whereRaw(`upper("currency") = ?`, [conn.defaultCurrency.toUpperCase()])
+    .whereRaw(
+      `("status" <> 'failed' or "stripeTransferId" is not null or ("metadata"->>'transferState') in ('posted','reconcile_required','duplicate_review'))`,
+    )
+    .select(db.raw(`coalesce(sum(("metadata"->>'amountMinor')::bigint), 0) as total`))) as unknown as Array<{ total: string }>;
+  return Number(row?.total ?? 0);
+}
+
+/** How much of the cap is left this month, or null when there is no cap. */
+export async function brandStripeCapLeft(
+  db: Knex,
+  conn: BrandStripeConnectionRow,
+  now: Date = new Date(),
+): Promise<{ currency: string; leftMinor: number } | null> {
+  if (conn.monthlyCapMinor == null || !conn.defaultCurrency) return null;
+  const left = Number(conn.monthlyCapMinor) - (await brandStripeSentThisMonth(db, conn, now));
+  return { currency: conn.defaultCurrency.toUpperCase(), leftMinor: Math.max(0, left) };
+}
+
+/** Set or clear the cap. `cap` is in major units of the default currency. */
+export async function setBrandStripeCap(db: Knex, tenantId: string, cap: number | null): Promise<BrandStripeView> {
+  const conn = await onboardingBrandStripe(db, tenantId);
+  if (!conn) throw new BrandStripeError('not_connected', 'Connect a Stripe key first.');
+  const minor = cap === null ? null : toStripeMinor(cap, conn.defaultCurrency);
+  if (minor !== null && minor <= 0) throw new BrandStripeError('invalid_cap', 'Enter an amount above zero, or leave it empty for no cap.');
+  await db(TABLES.BrandStripeConnection)
+    .where({ id: conn.id, tenantId })
+    .update({ monthlyCapMinor: minor, capNotifiedFor: null, updatedAt: new Date() });
+  return brandStripeView(db, tenantId);
+}
+
+/** The planner held payouts back for the cap. The admins hear once a month. */
+export async function noteBrandStripeCapReached(db: Knex, conn: BrandStripeConnectionRow, now: Date = new Date()): Promise<void> {
+  const month = monthKey(now);
+  const first = await db(TABLES.BrandStripeConnection)
+    .where({ id: conn.id, tenantId: conn.tenantId })
+    .where((qb) => {
+      void qb.whereNull('capNotifiedFor').orWhereNot({ capNotifiedFor: month });
+    })
+    .update({ capNotifiedFor: month });
+  if (first === 0) return;
+  const cap = `${fromStripeMinor(Number(conn.monthlyCapMinor), conn.defaultCurrency).toFixed(2)} ${conn.defaultCurrency ?? ''}`.trim();
+  await alertBrandStripeAdmins(db, conn.tenantId, 'cap_reached', cap);
 }
 
 /** Call from any catch around a Stripe call on the payout rail. If the
@@ -351,6 +468,7 @@ export async function noteStripeFailure(stripe: Stripe, err: unknown, platformDb
 
 export type BrandStripeErrorCode =
   | 'not_offered'
+  | 'invalid_cap'
   | 'full_key_refused'
   | 'not_a_restricted_key'
   | 'test_key_refused'
@@ -422,6 +540,10 @@ export interface BrandStripeView {
   /** Payouts on this account that are not finished. Blocks disconnect and
    *  a switch to another account. */
   openPayouts: number;
+  /** The monthly cap and what counts against it so far this month, in
+   *  major units of `defaultCurrency`. Null cap: none set. */
+  monthlyCap: number | null;
+  sentThisMonth: number;
   lastError: string | null;
   connectedAt: string | null;
   verifiedAt: string | null;
@@ -444,7 +566,7 @@ export async function brandStripeView(db: Knex, tenantId: string): Promise<Brand
   if (!conn) {
     return {
       connected: false, status: null, keyPreview: null, stripeAccountId: null, country: null, defaultCurrency: null,
-      livemode: null, webhooks: false, webhookError: null, balanceConfirmed: false, openPayouts: 0, lastError: null,
+      livemode: null, webhooks: false, webhookError: null, balanceConfirmed: false, openPayouts: 0, monthlyCap: null, sentThisMonth: 0, lastError: null,
       connectedAt: null, verifiedAt: null, disconnectedAt: null,
     };
   }
@@ -461,6 +583,8 @@ export async function brandStripeView(db: Knex, tenantId: string): Promise<Brand
     webhookError: live ? conn.webhookError : null,
     balanceConfirmed: live && !!conn.balanceConfirmedAt,
     openPayouts: await openBrandPayouts(db, tenantId),
+    monthlyCap: live && conn.monthlyCapMinor != null ? fromStripeMinor(Number(conn.monthlyCapMinor), conn.defaultCurrency) : null,
+    sentThisMonth: live ? fromStripeMinor(await brandStripeSentThisMonth(db, conn), conn.defaultCurrency) : 0,
     lastError: conn.status === 'invalid' ? conn.lastError : null,
     connectedAt: conn.connectedAt.toISOString(),
     verifiedAt: conn.verifiedAt?.toISOString() ?? null,
@@ -738,36 +862,64 @@ export async function connectBrandStripe(
   };
 
   if (!existing) {
-    const endpoints = await registerEndpoints(client, probe);
-    try {
-      await db(TABLES.BrandStripeConnection).insert({
-        id, tenantId, ...base, ...endpoints, keyVersion: 1, connectedByAdminId: input.adminId ?? null, connectedAt: now,
-      });
-    } catch (err) {
-      // Lost a race for this Stripe account (the unique index): the
-      // endpoints just registered belong to no connection.
-      await discardEndpoints(client, endpoints);
-      throw err;
-    }
+    // No endpoints yet: they are registered once this row has committed
+    // (ensureBrandStripeEndpoints), so a save that fails leaves nothing
+    // behind in the brand's Stripe account.
+    await db(TABLES.BrandStripeConnection).insert({
+      id, tenantId, ...base, keyVersion: 1, connectedByAdminId: input.adminId ?? null, connectedAt: now,
+    });
   } else {
     // The same account keeps its endpoints (their secrets stay valid) and
     // its balance confirmation. Another account starts over.
     const keepEndpoints = sameAccount && !!existing.accountEndpointId && !!existing.connectEndpointId;
-    const endpoints = keepEndpoints ? {} : await registerEndpoints(client, probe);
+    if (!keepEndpoints && existing.keyEnc && (existing.accountEndpointId || existing.connectEndpointId)) {
+      // Endpoints on the account being left, while its key still opens.
+      try {
+        await removeEndpoints(brandStripeClient(existing), existing);
+      } catch {
+        // An unreadable or refused key can't remove them.
+      }
+    }
     await db(TABLES.BrandStripeConnection)
       .where({ id: existing.id, tenantId })
       .update({
         ...base,
         ...(keepEndpoints
           ? {}
-          : { accountEndpointId: null, accountEndpointSecretEnc: null, connectEndpointId: null, connectEndpointSecretEnc: null }),
-        ...endpoints,
+          : { accountEndpointId: null, accountEndpointSecretEnc: null, connectEndpointId: null, connectEndpointSecretEnc: null, webhookError: null }),
         keyVersion: existing.keyVersion + 1,
         ...(sameAccount && existing.status !== 'disconnected' ? {} : { balanceConfirmedAt: null, connectedAt: now, connectedByAdminId: input.adminId ?? null }),
       });
   }
   clients.delete(id);
   return brandStripeView(db, tenantId);
+}
+
+/**
+ * Register the connection's two webhook endpoints if it has none. Called
+ * once a save has COMMITTED and by the daily job, never inside the save:
+ * an endpoint is something in the brand's Stripe account, and it must only
+ * exist for a connection that does. `platformDb` is the privileged pool;
+ * each write is its own statement, so nothing here can roll back after
+ * Stripe has been told.
+ */
+export async function ensureBrandStripeEndpoints(platformDb: Knex, tenantId: string): Promise<void> {
+  const conn = await getBrandStripeConnection(platformDb, tenantId);
+  if (!conn || conn.status !== 'active' || !conn.keyEnc) return;
+  if (conn.accountEndpointId && conn.connectEndpointId) return;
+  let client: Stripe;
+  try {
+    client = brandStripeClient(conn);
+  } catch {
+    return;
+  }
+  const endpoints = await registerEndpoints(client, conn);
+  const saved = await platformDb(TABLES.BrandStripeConnection)
+    .where({ id: conn.id, keyVersion: conn.keyVersion, status: 'active' })
+    .whereNull('accountEndpointId')
+    .update({ ...endpoints, updatedAt: new Date() });
+  // Replaced, disconnected or done by another worker meanwhile.
+  if (saved === 0) await discardEndpoints(client, endpoints);
 }
 
 /** The admin confirms the brand keeps money in its Stripe balance for

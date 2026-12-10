@@ -39,6 +39,7 @@ import { ipRateLimit } from '../middleware/rate-limit.js';
 import {
   PayerHeldError,
   brandStripeClient,
+  ensureBrandStripeEndpoints,
   isCredentialError,
   noteStripeFailure,
   openEndpointSecret,
@@ -171,13 +172,21 @@ export async function sweepBrandStripeTransfers(opts: { days?: number; limit?: n
   checked: number;
   changed: number;
   skipped: number;
+  /** Transfers found in a settled payout's group that the payout doesn't
+   *  record: money that moved outside the ledger. Logged as an alarm. */
+  orphans: number;
 }> {
   const since = new Date(Date.now() - (opts.days ?? 90) * 86_400_000);
-  const out = { checked: 0, changed: 0, skipped: 0 };
+  const out = { checked: 0, changed: 0, skipped: 0, orphans: 0 };
   const connections = (await privilegedDb<BrandStripeConnectionRow>(TABLES.BrandStripeConnection)
     .where({ status: 'active' })
     .whereNotNull('keyEnc')) as BrandStripeConnectionRow[];
   for (const conn of connections) {
+    // A connection whose endpoints never got registered (Stripe was down,
+    // the process died after the save) gets them here.
+    await ensureBrandStripeEndpoints(privilegedDb, conn.tenantId).catch((err) => {
+      console.error(`[brand-stripe] could not register endpoints for connection ${conn.id}: ${sanitizeStripeError(err)}`);
+    });
     let stripe: Stripe;
     try {
       stripe = brandStripeClient(conn);
@@ -193,7 +202,6 @@ export async function sweepBrandStripeTransfers(opts: { days?: number; limit?: n
     while (!dead) {
       const payouts = (await privilegedDb<PayoutRow>(TABLES.Payout)
         .where({ tenantId: conn.tenantId })
-        .whereNotNull('stripeTransferId')
         .whereRaw(`("metadata"->'payer'->>'accountId') = ?`, [conn.stripeAccountId])
         .where('createdAt', '>=', since)
         .modify((qb) => {
@@ -208,17 +216,30 @@ export async function sweepBrandStripeTransfers(opts: { days?: number; limit?: n
       after = payouts[payouts.length - 1]!.id;
       for (const payout of payouts) {
         try {
-          const transfer = await stripe.transfers.retrieve(payout.stripeTransferId!);
+          // The whole group, not only the transfer on the row: a POST that
+          // landed late, after the payout was settled some other way, is a
+          // second transfer nothing else would ever look at.
+          const group = await stripe.transfers.list({ transfer_group: payout.id, limit: 100 });
           out.checked += 1;
-          const reversedNow = Number(transfer.amount_reversed ?? 0);
-          const fully = transfer.reversed === true || (reversedNow > 0 && reversedNow >= Number(transfer.amount));
-          if (reversedNow === 0 && !fully) continue;
-          // Already recorded: nothing to apply.
-          const recorded = (payout.metadata as { reversal?: { transferId?: string; amountReversedMinor?: number } } | null)?.reversal;
-          const seen = recorded?.transferId === transfer.id ? Number(recorded.amountReversedMinor ?? 0) : 0;
-          if (seen >= reversedNow && (!fully || payout.status === 'failed')) continue;
-          await applyBrandTransfer(conn, transfer, 'transfer.updated', stripe);
-          out.changed += 1;
+          for (const transfer of group.data) {
+            if (transfer.id !== payout.stripeTransferId) {
+              // Exactly what the missed transfer.created event would have
+              // done: an open intent takes it in its stride, a settled
+              // payout raises the orphan alarm for an operator.
+              const result = await applyBrandTransfer(conn, transfer, 'transfer.created', stripe);
+              if (result === 'transfer_created_orphan') out.orphans += 1;
+              continue;
+            }
+            const reversedNow = Number(transfer.amount_reversed ?? 0);
+            const fully = transfer.reversed === true || (reversedNow > 0 && reversedNow >= Number(transfer.amount));
+            if (reversedNow === 0 && !fully) continue;
+            // Already recorded: nothing to apply.
+            const recorded = (payout.metadata as { reversal?: { transferId?: string; amountReversedMinor?: number } } | null)?.reversal;
+            const seen = recorded?.transferId === transfer.id ? Number(recorded.amountReversedMinor ?? 0) : 0;
+            if (seen >= reversedNow && (!fully || payout.status === 'failed')) continue;
+            await applyBrandTransfer(conn, transfer, 'transfer.updated', stripe);
+            out.changed += 1;
+          }
         } catch (err) {
           await noteStripeFailure(stripe, err);
           out.skipped += 1;

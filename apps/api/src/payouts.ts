@@ -75,7 +75,14 @@ import {
 import { REVSHARE_FEE_BPS, type OpenPartnerMode } from './stripe.js';
 import { db as platformDb } from './db.js';
 import { connectAccountReady, connectNeedsFunding, resolvePayoutMethod } from './payout-method.js';
-import { brandStripeOffered, partnerOnBrandRail, payerFor, payingBrandStripe } from './brand-stripe.js';
+import {
+  brandStripeCapLeft,
+  brandStripeOffered,
+  noteBrandStripeCapReached,
+  partnerOnBrandRail,
+  payerFor,
+  payingBrandStripe,
+} from './brand-stripe.js';
 import { partnerPayoutHolds, type PayoutHoldReason } from './sanctions-screening.js';
 import { centsToStripeMinor, fromStripeMinor, majorToCents } from './stripe-amounts.js';
 import type { PayoutTransferMeta } from './payout-transfers.js';
@@ -122,6 +129,9 @@ export interface PayoutRunResult {
    *  commissions stay approved and unclaimed until the hold lifts.
    *  `amount` is the gross owed. */
   heldForCompliance: Array<{ partnerId: string; currency: string; amount: number; reason: PayoutHoldReason }>;
+  /** Not sent because the brand's monthly cap on its own Stripe account
+   *  (brand-stripe.ts) would be passed. The commissions stay approved. */
+  heldForCap?: Array<{ partnerId: string; currency: string; amount: number }>;
   /** Connect-rail rows come back 'pending': the Payout intent is written
    *  and its commissions are frozen, but the transfer is posted later by
    *  `executePayoutTransfers`. Manual-rail rows are 'pending' too (the
@@ -277,6 +287,9 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
   const skippedUnfunded: PayoutRunResult['skippedUnfunded'] = [];
   const heldForClawback: PayoutRunResult['heldForClawback'] = [];
   const heldForCompliance: PayoutRunResult['heldForCompliance'] = [];
+  const heldForCap: NonNullable<PayoutRunResult['heldForCap']> = [];
+  // What is left of the brand's monthly cap, counted down as this run plans.
+  const cap = brandStripe ? await brandStripeCapLeft(db, brandStripe) : null;
   const pendingNotifications: PendingPayoutNotification[] = [];
   const fundingCandidates: Array<{ currency: string; candidate: ReservationCandidate }> = [];
 
@@ -403,6 +416,17 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
     if (thresholdCents > 0 && group.currency === thresholdCurrency && amountCents < thresholdCents) {
       skipped.push({ partnerId: partner.id, currency: group.currency, amount });
       continue;
+    }
+
+    // The brand's monthly cap on its own Stripe account. Checked before
+    // anything is claimed or written; smaller payouts later in the run can
+    // still fit under it.
+    if (cap && canTransfer && !fundedRail && group.currency === cap.currency) {
+      if (amountMinor > cap.leftMinor) {
+        heldForCap.push({ partnerId: partner.id, currency: group.currency, amount });
+        continue;
+      }
+      cap.leftMinor -= amountMinor;
     }
 
     const platformFee = mode === 'revshare' ? Math.round(amount * REVSHARE_FEE_BPS) / 10000 : 0;
@@ -661,6 +685,9 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
     }
   }
 
+  // The cap held something back: the brand's admins hear once a month.
+  if (heldForCap.length > 0 && brandStripe) await noteBrandStripeCapReached(db, brandStripe);
+
   return {
     runId,
     mode,
@@ -669,6 +696,7 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
     skippedUnfunded,
     heldForClawback,
     heldForCompliance,
+    ...(heldForCap.length > 0 ? { heldForCap } : {}),
     pendingNotifications,
   };
 }
