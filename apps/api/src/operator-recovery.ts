@@ -82,6 +82,7 @@ import {
   type PayoutRow,
 } from '@openpartner/db';
 import { stripe as defaultStripe } from './stripe.js';
+import { stripeForPayout } from './brand-stripe.js';
 import {
   disposeIntent,
   listTransferGroup,
@@ -316,14 +317,30 @@ async function claimRequests(
   });
 }
 
+/**
+ * The Stripe client for a direct-rail request: the account frozen on its
+ * payout. A brand's payout is looked up, listed and reversed in the
+ * brand's account, never the instance's, where an empty listing would
+ * read as "no transfer exists" and license paying again. Throws
+ * PayerHeldError while the brand's key is unusable; both callers treat a
+ * throw as "try again later".
+ */
+async function clientForRequest(db: Knex, instance: Stripe, request: OperatorRecoveryRequestRow): Promise<Stripe> {
+  if (request.rail !== 'direct_connect') return instance;
+  const payout = (await db<PayoutRow>(TABLES.Payout).where({ id: request.targetId }).first()) as PayoutRow | undefined;
+  if (!payout || payout.tenantId !== request.tenantId) return instance;
+  return (await stripeForPayout(db, payout, () => instance)).stripe;
+}
+
 async function applyOne(
   db: Knex,
-  stripe: Stripe,
+  instanceStripe: Stripe,
   request: OperatorRecoveryRequestRow,
   token: string,
   takeover: boolean,
   result: RecoveryApplyResult,
 ): Promise<void> {
+  const stripe = await clientForRequest(db, instanceStripe, request);
   // THE TENANT BOUNDARY — before anything else (see file header). The
   // read is by rail, which the table's CHECK constraint pins to the two
   // known values, so it is safe even for otherwise-malformed rows. This
@@ -771,10 +788,11 @@ async function recheckAppliedRequests(
  *  lost its claim mid-listing never re-raises a settled alarm. */
 async function recheckOne(
   db: Knex,
-  stripe: Stripe,
+  instanceStripe: Stripe,
   request: OperatorRecoveryRequestRow,
 ): Promise<{ outcome: string; alert: string | null }> {
-  if (targetsFundedTransfer(request)) return recheckFundedTransfer(db, stripe, request);
+  if (targetsFundedTransfer(request)) return recheckFundedTransfer(db, instanceStripe, request);
+  const stripe = await clientForRequest(db, instanceStripe, request);
   const payout = (await db<PayoutRow>(TABLES.Payout)
     .where({ id: request.targetId })
     .first()) as PayoutRow | undefined;

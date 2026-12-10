@@ -13,6 +13,8 @@ import { trustProxyFromEnv } from '@openpartner/db';
 import { stripeWebhookRouter } from './routes/stripe-webhook.js';
 import { stripeAppWebhookRouter } from './routes/stripe-app-webhook.js';
 import { paypalWebhookRouter } from './routes/paypal-webhook.js';
+import { brandStripeWebhookRouter } from './routes/brand-stripe-webhook.js';
+import { brandStripeRouter } from './routes/brand-stripe.js';
 import { paypalRouter } from './routes/paypal.js';
 import { stripeAppCallbackRouter, stripeAppRouter } from './routes/stripe-app.js';
 import { identifyRouter } from './routes/identify.js';
@@ -226,6 +228,9 @@ export function createApp(options: { enableLogger?: boolean; logDestination?: De
   // Brands' own PayPal apps, for Pay with PayPal: verified by PayPal, raw
   // body, the tenant from the connection the URL names (paypal-webhook.ts).
   app.use(paypalWebhookRouter);
+  // A brand's own Stripe account (Pay with Stripe): raw body, tenant from
+  // the connection in the URL.
+  app.use(brandStripeWebhookRouter);
 
   // /import is a full-database bundle; 1 MB caps out around a few
   // hundred Click rows. Give it its own parser before the global one
@@ -341,6 +346,7 @@ export function createApp(options: { enableLogger?: boolean; logDestination?: De
   app.use(stripeAppRouter);
   app.use(payoutsRouter);
   app.use(paypalRouter);
+  app.use(brandStripeRouter);
   app.use(recoveryRouter);
   app.use(commissionsRouter);
   app.use(bonusesRouter);

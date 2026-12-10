@@ -763,7 +763,7 @@ function isOwnBilling(
 
 /** What the tenant-billing handlers need beyond the transaction: the
  *  platform Stripe client, and the overdue notices to send after commit. */
-interface TenantBillingContext {
+export interface TenantBillingContext {
   stripe: Stripe;
   overdue: InvoiceOverdue[];
 }
@@ -806,7 +806,7 @@ function reversalRecord(
 
 // Connect-side events. These don't produce attribution Events — they update
 // Partner (onboarding progress) and Payout (transfer resolution) rows.
-async function handleConnectEvent(
+export async function handleConnectEvent(
   trx: Knex.Transaction,
   event: Stripe.Event,
   tenantId: string,
@@ -846,6 +846,10 @@ async function handleConnectEvent(
         }
       }
       const readiness: PartnerStripeReadiness = {
+        // Where the account lives and the country the partner gave are
+        // set at onboarding (routes/connect.ts) and stay with the account.
+        ...(stored?.accountId === account.id && stored.sourceAccountId ? { sourceAccountId: stored.sourceAccountId } : {}),
+        ...(stored?.accountId === account.id && stored.country ? { country: stored.country } : {}),
         accountId: account.id,
         chargesEnabled: account.charges_enabled,
         payoutsEnabled: account.payouts_enabled,

@@ -416,6 +416,17 @@ const JOBS: ScheduledJob[] = [
     },
   },
   {
+    name: 'brand-stripe-transfer-reread',
+    cronExpr: '35 4 * * *',
+    description:
+      'For each hosted brand paying partners from its own Stripe account, re-read the transfers behind the last 90 days of payouts and record any reversal a missed webhook left unseen (brand-stripe.ts; daily 04:35 UTC)',
+    handler: async () => {
+      if (getMode() === 'selfhost') return { skipped: 'selfhost' };
+      const { sweepBrandStripeTransfers } = await import('./routes/brand-stripe-webhook.js');
+      return sweepBrandStripeTransfers();
+    },
+  },
+  {
     name: 'portal-domain-reverify',
     cronExpr: '45 4 * * *',
     description:
@@ -645,6 +656,7 @@ export const TENANT_PURGE_ORDER = [
   TABLES.PaypalPayoutBatch,
   TABLES.PaypalSubscription,
   TABLES.PaypalConnection,
+  TABLES.BrandStripeConnection,
   TABLES.PortalCustomDomain,
   // Before Payout (PayoutReversal.payoutId).
   TABLES.PayoutReversal,

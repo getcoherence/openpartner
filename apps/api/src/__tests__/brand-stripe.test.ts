@@ -1,0 +1,659 @@
+/**
+ * Pay with Stripe: a hosted brand's own Stripe account pays its partners
+ * (brand-stripe.ts, docs/brand-stripe-payouts.md).
+ *
+ * DB-backed. Each brand's Stripe is a hand-rolled fake keyed by the
+ * restricted key, so a test can assert which account a call reached, and
+ * that the instance's own client was never touched.
+ */
+
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import Stripe from 'stripe';
+import request from 'supertest';
+import { ulid } from 'ulid';
+import { TABLES, DEFAULT_TENANT_ID, type BrandStripeConnectionRow } from '@openpartner/db';
+import { db } from '../db.js';
+import { createApp } from '../app.js';
+import { openBound } from '../crypto.js';
+import { runPayouts } from '../payouts.js';
+import { executePayoutTransfers, idempotencyKeyFor } from '../payout-transfers.js';
+import {
+  BrandStripeError,
+  __resetBrandStripeForTests,
+  __setBrandStripeClientFactoryForTests,
+  brandStripeReaches,
+  brandStripeView,
+  confirmBrandStripeBalance,
+  connectBrandStripe,
+  disconnectBrandStripe,
+  getBrandStripeConnection,
+  openEndpointSecret,
+  sanitizeStripeError,
+  setBrandStripeSettings,
+} from '../brand-stripe.js';
+import { sweepBrandStripeTransfers } from '../routes/brand-stripe-webhook.js';
+
+const skipIntegration = !process.env.DATABASE_URL || process.env.INTEGRATION === 'skip';
+const TENANT = DEFAULT_TENANT_ID;
+const OTHER = ulid();
+const KEY_A = 'rk_' + 'test_AAAAAAAAAAAAAAAAAAAAaaaa';
+const KEY_A2 = 'rk_' + 'test_AAAAAAAAAAAAAAAAAAAArot8';
+const KEY_B = 'rk_' + 'test_BBBBBBBBBBBBBBBBBBBBbbbb';
+const KEY_OTHER_ACCOUNT = 'rk_' + 'test_CCCCCCCCCCCCCCCCCCCCcccc';
+const ACCOUNT_OF: Record<string, string> = {
+  [KEY_A]: 'acct_brand_a',
+  [KEY_A2]: 'acct_brand_a',
+  [KEY_B]: 'acct_brand_b',
+  [KEY_OTHER_ACCOUNT]: 'acct_brand_c',
+};
+
+const real = new Stripe('sk_test_signing_only');
+const ADMIN_KEY = 'op_test_brand_stripe_0123456789abcdef';
+process.env.ADMIN_API_KEY = ADMIN_KEY;
+const admin = { Authorization: `Bearer ${ADMIN_KEY}` };
+const app = createApp({ enableLogger: false });
+
+// ---- Fake Stripe ----------------------------------------------------------
+
+interface FakeTransfer {
+  id: string;
+  amount: number;
+  currency: string;
+  destination?: string;
+  transfer_group?: string;
+  metadata: Record<string, string>;
+  amount_reversed?: number;
+  reversed?: boolean;
+  created?: number;
+}
+
+interface Fake {
+  key: string;
+  stripe: Stripe;
+  transfers: FakeTransfer[];
+  create: ReturnType<typeof vi.fn>;
+  accountsCreate: ReturnType<typeof vi.fn>;
+  /** Thrown by every call while set: a revoked key, a missing permission. */
+  fail: Error | null;
+  failOnly: string | null;
+}
+
+const fakes = new Map<string, Fake>();
+
+function credentialError(status = 401): Error {
+  return Object.assign(new Error('Invalid API Key provided: rk_' + 'test_AAAAAAAAAAAAAAAAAAAAaaaa'), {
+    statusCode: status,
+    type: status === 401 ? 'StripeAuthenticationError' : 'StripePermissionError',
+  });
+}
+
+function fakeFor(key: string): Fake {
+  const existing = fakes.get(key);
+  if (existing) return existing;
+  const f: Fake = { key, transfers: [], fail: null, failOnly: null } as unknown as Fake;
+  const guard = (name: string) => {
+    if (f.fail && (!f.failOnly || f.failOnly === name)) throw f.fail;
+  };
+  f.create = vi.fn(async (params: { amount: number; currency: string; destination?: string; transfer_group?: string; metadata: Record<string, string> }) => {
+    guard('transfers.create');
+    const t: FakeTransfer = { id: `tr_${ulid()}`, ...params, created: Math.floor(Date.now() / 1000) };
+    f.transfers.push(t);
+    return t;
+  });
+  f.accountsCreate = vi.fn(async (params: { country?: string }) => {
+    guard('accounts.create');
+    return { id: `acct_partner_${ulid().slice(0, 8)}`, type: 'standard', country: params.country };
+  });
+  f.stripe = {
+    accounts: {
+      retrieveCurrent: vi.fn(async () => {
+        guard('accounts.retrieveCurrent');
+        return { id: ACCOUNT_OF[key], country: 'US', default_currency: 'usd' };
+      }),
+      list: vi.fn(async () => {
+        guard('accounts.list');
+        return { data: [] };
+      }),
+      create: f.accountsCreate,
+      retrieve: vi.fn(async (id: string) => {
+        guard('accounts.retrieve');
+        return { id, type: 'standard', charges_enabled: true, payouts_enabled: true, details_submitted: true, capabilities: { transfers: 'active' } };
+      }),
+    },
+    accountLinks: { create: vi.fn(async () => ({ url: 'https://connect.stripe.test/onboard', expires_at: 1 })) },
+    balance: {
+      retrieve: vi.fn(async () => {
+        guard('balance.retrieve');
+        return { available: [{ amount: 12_000, currency: 'usd' }] };
+      }),
+    },
+    transfers: {
+      create: f.create,
+      list: vi.fn(async ({ transfer_group }: { transfer_group?: string }) => {
+        guard('transfers.list');
+        return { data: f.transfers.filter((t) => !transfer_group || t.transfer_group === transfer_group), has_more: false };
+      }),
+      retrieve: vi.fn(async (id: string) => {
+        guard('transfers.retrieve');
+        const t = f.transfers.find((x) => x.id === id);
+        if (!t) throw Object.assign(new Error('No such transfer'), { statusCode: 404, type: 'StripeInvalidRequestError' });
+        return t;
+      }),
+    },
+    webhookEndpoints: {
+      list: vi.fn(async () => {
+        guard('webhookEndpoints.list');
+        return { data: [] };
+      }),
+      create: vi.fn(async (params: { url: string; connect?: boolean }) => ({ id: `we_${ulid()}`, secret: `whsec_${params.connect ? 'connect' : 'account'}_${key.slice(-4)}` })),
+      del: vi.fn(async () => ({ deleted: true })),
+    },
+    webhooks: real.webhooks,
+  } as unknown as Stripe;
+  fakes.set(key, f);
+  return f;
+}
+
+/** The instance's own client. Nothing on a brand payout may reach it. */
+function instanceStripe() {
+  const create = vi.fn(async () => {
+    throw new Error('the instance client must never pay a brand payout');
+  });
+  const list = vi.fn(async () => ({ data: [], has_more: false }));
+  return { stripe: { transfers: { create, list, retrieve: vi.fn() } } as unknown as Stripe, create, list };
+}
+
+// ---- Seeding --------------------------------------------------------------
+
+async function seedPartner(tenantId: string, sourceAccountId: string | null, ready = true): Promise<{ id: string; accountId: string }> {
+  const id = ulid();
+  const accountId = `acct_p_${id.slice(0, 10)}`;
+  await db(TABLES.Partner).insert({
+    id,
+    tenantId,
+    email: `p${id}@example.test`,
+    name: 'P',
+    stripeConnectAccountId: accountId,
+    metadata: { stripe: { accountId, payoutsEnabled: ready, ...(sourceAccountId ? { sourceAccountId } : {}) } },
+  });
+  return { id, accountId };
+}
+
+async function seedApproved(tenantId: string, partnerId: string, amount = '40.00'): Promise<string> {
+  const programId = ulid();
+  await db(TABLES.Program).insert({
+    id: programId, tenantId, name: 'prog',
+    commissionRule: JSON.stringify([{ trigger: 'every', type: 'percent', value: 20 }]),
+    destinationUrl: 'https://x.test', attributionWindowDays: 60, attributionModel: 'last_click',
+  });
+  const clickId = ulid();
+  await db(TABLES.Click).insert({ id: clickId, tenantId, partnerId, programId, landingUrl: 'https://x.test/', ts: new Date() });
+  const eventId = ulid();
+  await db(TABLES.Event).insert({ id: eventId, tenantId, userId: `u-${clickId}`, type: 'invoice_paid', value: amount, currency: 'USD', ts: new Date() });
+  const attributionId = ulid();
+  await db(TABLES.Attribution).insert({
+    id: attributionId, tenantId, eventId, clickId, partnerId, programId, model: 'last_click', weight: '1', computedAt: new Date(),
+  });
+  const id = ulid();
+  await db(TABLES.Commission).insert({ id, tenantId, partnerId, attributionId, amount, currency: 'USD', status: 'approved' });
+  return id;
+}
+
+const connect = (tenantId: string, key: string) =>
+  db.transaction((trx) => connectBrandStripe(trx, db, tenantId, { key }));
+const plan = (tenantId: string) => db.transaction((trx) => runPayouts(trx, tenantId));
+
+async function connectAndConfirm(tenantId: string, key: string): Promise<BrandStripeConnectionRow> {
+  await connect(tenantId, key);
+  await confirmBrandStripeBalance(db, tenantId);
+  return (await getBrandStripeConnection(db, tenantId))!;
+}
+
+const payoutOf = async (id: string) =>
+  (await db(TABLES.Payout).where({ id }).first()) as {
+    id: string; status: string; stripeTransferId: string | null;
+    metadata: { transferState?: string; payer?: { kind: string; accountId: string }; reversal?: unknown; lastError?: string };
+  };
+
+const TABLES_TO_CLEAN = [
+  TABLES.CommissionAdjustment, TABLES.Commission, TABLES.Attribution, TABLES.Event, TABLES.Click,
+  TABLES.Payout, TABLES.Program, TABLES.Partner, TABLES.HostedFundingAuthorization, TABLES.BrandStripeConnection,
+];
+
+async function clean() {
+  for (const tenantId of [TENANT, OTHER]) {
+    for (const t of TABLES_TO_CLEAN) await db(t).where({ tenantId }).del();
+  }
+}
+
+let tenantBefore: Record<string, unknown> | undefined;
+const envBefore = { mode: process.env.OPENPARTNER_MODE, node: process.env.NODE_ENV, portal: process.env.PORTAL_URL };
+const hosted = { billingPlan: 'flex', stripeCustomerId: 'cus_test', stripeSubscriptionId: 'sub_test' };
+
+beforeAll(async () => {
+  if (skipIntegration) return;
+  const t = await db(TABLES.Tenant).where({ id: TENANT }).first();
+  tenantBefore = { billingPlan: t.billingPlan, stripeCustomerId: t.stripeCustomerId, stripeSubscriptionId: t.stripeSubscriptionId, payoutRailPreference: t.payoutRailPreference };
+  await db(TABLES.Tenant).insert({ id: OTHER, slug: `brand-stripe-${OTHER.toLowerCase()}`, displayName: 'Other brand', ...hosted });
+});
+
+beforeEach(async () => {
+  if (skipIntegration) return;
+  await clean();
+  fakes.clear();
+  process.env.OPENPARTNER_MODE = 'flat';
+  process.env.PORTAL_URL = 'https://app.example.com';
+  __resetBrandStripeForTests();
+  __setBrandStripeClientFactoryForTests((key) => fakeFor(key).stripe);
+  await db(TABLES.Tenant).where({ id: TENANT }).update({ ...hosted, payoutRailPreference: 'auto' });
+  await setBrandStripeSettings(db, { enabled: true }, 'ops@example.com');
+});
+
+afterAll(async () => {
+  if (skipIntegration) return;
+  await clean();
+  await db(TABLES.Tenant).where({ id: OTHER }).del();
+  if (tenantBefore) await db(TABLES.Tenant).where({ id: TENANT }).update(tenantBefore);
+  await db(TABLES.PlatformSetting).where({ key: 'brandStripePayouts' }).del();
+  __setBrandStripeClientFactoryForTests(null);
+  process.env.OPENPARTNER_MODE = envBefore.mode;
+  process.env.NODE_ENV = envBefore.node;
+  process.env.PORTAL_URL = envBefore.portal;
+  if (envBefore.mode === undefined) delete process.env.OPENPARTNER_MODE;
+  if (envBefore.portal === undefined) delete process.env.PORTAL_URL;
+});
+
+// ---- Pure -----------------------------------------------------------------
+
+describe('pay with Stripe: rules that need no database', () => {
+  it('reaches only the partner countries tested from the brand’s own', () => {
+    expect(brandStripeReaches('US', 'GB')).toBe(true);
+    expect(brandStripeReaches('us', 'de')).toBe(true);
+    expect(brandStripeReaches('US', 'IN')).toBe(false);
+    expect(brandStripeReaches('GB', 'GB')).toBe(false);
+    expect(brandStripeReaches('US', null)).toBe(false);
+  });
+
+  it('never keeps key material in a stored error', () => {
+    const cleaned = sanitizeStripeError(credentialError());
+    expect(cleaned).not.toContain('AAAAAAAA');
+    expect(cleaned).toContain('Invalid API Key');
+  });
+});
+
+// ---- Connecting -----------------------------------------------------------
+
+describe.skipIf(skipIntegration)('pay with Stripe: connecting', () => {
+  it('stores the key sealed to its tenant and row, and never shows it', async () => {
+    const view = await connect(TENANT, KEY_A);
+    expect(view).toMatchObject({ connected: true, status: 'active', stripeAccountId: 'acct_brand_a', keyPreview: '…aaaa', webhooks: true, balanceConfirmed: false });
+    expect(JSON.stringify(view)).not.toContain(KEY_A);
+
+    const row = (await getBrandStripeConnection(db, TENANT))!;
+    expect(row.keyEnc).not.toContain(KEY_A);
+    expect(openBound(row.keyEnc!, `brand-stripe:key:${TENANT}:${row.id}`)).toBe(KEY_A);
+    // The same envelope on another tenant's row opens nothing.
+    expect(() => openBound(row.keyEnc!, `brand-stripe:key:${OTHER}:${row.id}`)).toThrow();
+    expect(openEndpointSecret(row, 'account')).toBe('whsec_account_aaaa');
+    expect(openEndpointSecret(row, 'connect')).toBe('whsec_connect_aaaa');
+  });
+
+  it('refuses a full secret key, a publishable key and, in production, a test key', async () => {
+    await expect(connect(TENANT, 'sk_live_0123456789abcdefghij')).rejects.toMatchObject({ code: 'full_key_refused' });
+    await expect(connect(TENANT, 'pk_live_0123456789abcdefghij')).rejects.toMatchObject({ code: 'not_a_restricted_key' });
+    process.env.NODE_ENV = 'production';
+    try {
+      await expect(connect(TENANT, KEY_A)).rejects.toMatchObject({ code: 'test_key_refused' });
+    } finally {
+      process.env.NODE_ENV = envBefore.node;
+    }
+    expect(await getBrandStripeConnection(db, TENANT)).toBeNull();
+  });
+
+  it('names the permission a key is missing', async () => {
+    const f = fakeFor(KEY_A);
+    f.fail = credentialError(403);
+    f.failOnly = 'transfers.list';
+    const err = (await connect(TENANT, KEY_A).catch((e) => e)) as BrandStripeError;
+    expect(err).toMatchObject({ code: 'missing_permission', detail: 'Transfers' });
+    expect(await getBrandStripeConnection(db, TENANT)).toBeNull();
+  });
+
+  it('one Stripe account backs one brand', async () => {
+    await connect(TENANT, KEY_A);
+    await expect(connect(OTHER, KEY_A2)).rejects.toMatchObject({ code: 'account_in_use' });
+  });
+
+  it('is refused while hosted funding is set up, and when the switch is off', async () => {
+    await db(TABLES.HostedFundingAuthorization).insert({
+      id: ulid(), tenantId: TENANT, adminId: null, termsVersion: 'test', stripePaymentMethodId: 'pm_x',
+      paymentMethodType: 'us_bank_account', acceptedAt: new Date(), revokedAt: null,
+    });
+    await expect(connect(TENANT, KEY_A)).rejects.toMatchObject({ code: 'funding_active' });
+    await setBrandStripeSettings(db, { enabled: false }, 'ops@example.com');
+    await expect(connect(OTHER, KEY_B)).rejects.toMatchObject({ code: 'not_offered' });
+  });
+
+  it('is never offered on self-host', async () => {
+    process.env.OPENPARTNER_MODE = 'selfhost';
+    await expect(connect(TENANT, KEY_A)).rejects.toMatchObject({ code: 'not_offered' });
+  });
+});
+
+// ---- Paying ---------------------------------------------------------------
+
+describe.skipIf(skipIntegration)('pay with Stripe: payouts', () => {
+  it('pays from the brand’s account, with the payer frozen on the payout, and never touches the instance’s client', async () => {
+    const conn = await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    const commissionId = await seedApproved(TENANT, partner.id);
+
+    const run = await plan(TENANT);
+    expect(run.payouts).toHaveLength(1);
+    const payoutId = run.payouts[0]!.payoutId;
+    expect((await payoutOf(payoutId)).metadata.payer).toEqual({
+      kind: 'brand', accountId: 'acct_brand_a', livemode: false, connectionId: conn.id,
+    });
+
+    const instance = instanceStripe();
+    const result = await executePayoutTransfers(db, { tenantId: TENANT, stripe: instance.stripe });
+    expect(result.confirmed).toHaveLength(1);
+    expect(instance.create).not.toHaveBeenCalled();
+    expect(instance.list).not.toHaveBeenCalled();
+    const f = fakeFor(KEY_A);
+    expect(f.create).toHaveBeenCalledTimes(1);
+    expect(f.create.mock.calls[0]![0]).toMatchObject({ amount: 4000, destination: partner.accountId, transfer_group: payoutId });
+    expect(f.create.mock.calls[0]![1]).toMatchObject({ idempotencyKey: idempotencyKeyFor(payoutId) });
+    expect((await payoutOf(payoutId)).status).toBe('paid');
+    expect((await db(TABLES.Commission).where({ id: commissionId }).first()).status).toBe('paid');
+  });
+
+  it('plans nothing on Stripe until the brand confirms it holds funds back', async () => {
+    await connect(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    await seedApproved(TENANT, partner.id);
+    const run = await plan(TENANT);
+    expect(run.payouts).toHaveLength(0);
+    expect(run.skippedUnfunded).toEqual([{ partnerId: partner.id, currency: 'USD', amount: 40 }]);
+  });
+
+  it('an account from before the brand connected is not paid from the brand’s Stripe', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    const legacy = await seedPartner(TENANT, null);
+    await seedApproved(TENANT, legacy.id);
+    const run = await plan(TENANT);
+    // `auto`: with no account under the brand's Stripe, the partner is paid by hand.
+    expect(run.payouts).toHaveLength(1);
+    expect((await db(TABLES.Payout).where({ id: run.payouts[0]!.payoutId }).first()).method).toBe('manual');
+    expect(fakeFor(KEY_A).create).not.toHaveBeenCalled();
+  });
+
+  it('two brands in one pass each pay from their own account', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    await connectAndConfirm(OTHER, KEY_B);
+    const a = await seedPartner(TENANT, 'acct_brand_a');
+    const b = await seedPartner(OTHER, 'acct_brand_b');
+    await seedApproved(TENANT, a.id, '40.00');
+    await seedApproved(OTHER, b.id, '70.00');
+    await plan(TENANT);
+    await plan(OTHER);
+
+    const instance = instanceStripe();
+    const result = await executePayoutTransfers(db, { stripe: instance.stripe });
+    expect(result.confirmed).toHaveLength(2);
+    expect(fakeFor(KEY_A).create.mock.calls.map((c) => [c[0].amount, c[0].destination])).toEqual([[4000, a.accountId]]);
+    expect(fakeFor(KEY_B).create.mock.calls.map((c) => [c[0].amount, c[0].destination])).toEqual([[7000, b.accountId]]);
+    expect(instance.create).not.toHaveBeenCalled();
+  });
+
+  it('a refused key holds the payout: nothing is released, and the repaired key sends it once', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    const commissionId = await seedApproved(TENANT, partner.id);
+    const payoutId = (await plan(TENANT)).payouts[0]!.payoutId;
+
+    const f = fakeFor(KEY_A);
+    f.fail = credentialError(401);
+    const instance = instanceStripe();
+    const first = await executePayoutTransfers(db, { tenantId: TENANT, stripe: instance.stripe });
+    expect(first.failed).toHaveLength(0);
+    expect(first.confirmed).toHaveLength(0);
+    // Held, not failed: the commission is still claimed by this payout.
+    expect((await payoutOf(payoutId)).status).toBe('pending');
+    expect((await db(TABLES.Commission).where({ id: commissionId }).first()).payoutId).toBe(payoutId);
+    const invalid = (await getBrandStripeConnection(db, TENANT))!;
+    expect(invalid.status).toBe('invalid');
+    expect(invalid.lastError).not.toContain('AAAAAAAA');
+
+    // While invalid, nothing is attempted and nothing new is planned.
+    const second = await executePayoutTransfers(db, { tenantId: TENANT, stripe: instance.stripe });
+    expect(second.held).toEqual([{ payoutId, reason: 'brand_stripe_invalid' }]);
+    await seedApproved(TENANT, partner.id, '10.00');
+    expect((await plan(TENANT)).payouts).toHaveLength(0);
+
+    // A new key for the SAME account resumes the same payout under the same idempotency key.
+    await connect(TENANT, KEY_A2);
+    const later = () => new Date(Date.now() + 60 * 60 * 1000); // past the retry cooldown, inside the key's window
+    const third = await executePayoutTransfers(db, { tenantId: TENANT, stripe: instance.stripe, now: later });
+    expect(third.confirmed.map((c) => c.payoutId)).toEqual([payoutId]);
+    const rotated = fakeFor(KEY_A2);
+    expect(rotated.create).toHaveBeenCalledTimes(1);
+    expect(rotated.create.mock.calls[0]![1]).toMatchObject({ idempotencyKey: idempotencyKeyFor(payoutId) });
+    expect(instance.create).not.toHaveBeenCalled();
+  });
+
+  it('with a payout in flight: another account is refused, disconnect is refused, and a swapped account holds it', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    await seedApproved(TENANT, partner.id);
+    const payoutId = (await plan(TENANT)).payouts[0]!.payoutId;
+
+    await expect(connect(TENANT, KEY_OTHER_ACCOUNT)).rejects.toMatchObject({ code: 'different_account' });
+    await expect(db.transaction((trx) => disconnectBrandStripe(trx, TENANT))).rejects.toMatchObject({ code: 'open_payouts' });
+    expect((await brandStripeView(db, TENANT)).openPayouts).toBe(1);
+
+    // Whatever put another account on the row, the payout stays with its own.
+    await db(TABLES.BrandStripeConnection).where({ tenantId: TENANT }).update({ stripeAccountId: 'acct_brand_c' });
+    const instance = instanceStripe();
+    const result = await executePayoutTransfers(db, { tenantId: TENANT, stripe: instance.stripe });
+    expect(result.held).toEqual([{ payoutId, reason: 'brand_stripe_account_changed' }]);
+    expect(fakeFor(KEY_A).create).not.toHaveBeenCalled();
+    expect(instance.create).not.toHaveBeenCalled();
+  });
+
+  it('disconnect deletes the key and keeps what past payouts need to stay readable', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    await seedApproved(TENANT, partner.id);
+    const payoutId = (await plan(TENANT)).payouts[0]!.payoutId;
+    await executePayoutTransfers(db, { tenantId: TENANT, stripe: instanceStripe().stripe });
+
+    const view = await db.transaction((trx) => disconnectBrandStripe(trx, TENANT));
+    expect(view).toMatchObject({ connected: false, status: 'disconnected', stripeAccountId: 'acct_brand_a', keyPreview: null });
+    const row = (await getBrandStripeConnection(db, TENANT))!;
+    expect(row.keyEnc).toBeNull();
+    expect(row.accountEndpointSecretEnc).toBeNull();
+    expect((await payoutOf(payoutId)).metadata.payer?.accountId).toBe('acct_brand_a');
+    // Hosted Connect is back on its fail-closed guard.
+    await seedApproved(TENANT, partner.id);
+    expect((await plan(TENANT)).payouts.filter((p) => !p.error)).toHaveLength(0);
+  });
+});
+
+// ---- Events ---------------------------------------------------------------
+
+describe.skipIf(skipIntegration)('pay with Stripe: events from the brand’s account', () => {
+  async function paidPayout(tenantId: string, key: string, source: string) {
+    const conn = await connectAndConfirm(tenantId, key);
+    const partner = await seedPartner(tenantId, source);
+    await seedApproved(tenantId, partner.id);
+    const payoutId = (await plan(tenantId)).payouts[0]!.payoutId;
+    await executePayoutTransfers(db, { tenantId, stripe: instanceStripe().stripe });
+    const transfer = fakeFor(key).transfers.find((t) => t.transfer_group === payoutId)!;
+    return { conn: (await getBrandStripeConnection(db, tenantId))!, payoutId, transfer, connectedAt: conn.connectedAt };
+  }
+
+  const deliver = (connectionId: string, kind: string, secret: string, event: Record<string, unknown>) => {
+    const payload = JSON.stringify({ livemode: false, ...event });
+    return request(app)
+      .post(`/webhooks/brand-stripe/${connectionId}/${kind}`)
+      .set('Content-Type', 'application/json')
+      .set('Stripe-Signature', real.webhooks.generateTestHeaderString({ payload, secret }))
+      .send(payload);
+  };
+
+  it('a reversal is read back from Stripe and recorded on the payout', async () => {
+    const { conn, payoutId, transfer } = await paidPayout(TENANT, KEY_A, 'acct_brand_a');
+    transfer.amount_reversed = 1000;
+    // The payload claims nothing was reversed. What Stripe says now is what counts.
+    const res = await deliver(conn.id, 'account', 'whsec_account_aaaa', {
+      id: 'evt_1', type: 'transfer.updated', data: { object: { id: transfer.id, amount_reversed: 0 } },
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.result).toBe('transfer_partial_reversal_recorded');
+    expect((await payoutOf(payoutId)).metadata.reversal).toEqual({ transferId: transfer.id, transferAmountMinor: 4000, amountReversedMinor: 1000 });
+
+    transfer.amount_reversed = 4000;
+    transfer.reversed = true;
+    await deliver(conn.id, 'account', 'whsec_account_aaaa', { id: 'evt_2', type: 'transfer.reversed', data: { object: { id: transfer.id } } });
+    expect((await payoutOf(payoutId)).status).toBe('failed');
+  });
+
+  it('refuses a delivery signed with anything but that connection’s secret', async () => {
+    const { conn, payoutId, transfer } = await paidPayout(TENANT, KEY_A, 'acct_brand_a');
+    transfer.amount_reversed = 4000;
+    transfer.reversed = true;
+    const event = { id: 'evt_x', type: 'transfer.reversed', data: { object: { id: transfer.id } } };
+    expect((await deliver(conn.id, 'account', 'whsec_account_bbbb', event)).status).toBe(400);
+    // The Connect endpoint's secret is not the account endpoint's.
+    expect((await deliver(conn.id, 'account', 'whsec_connect_aaaa', event)).status).toBe(400);
+    expect((await payoutOf(payoutId)).status).toBe('paid');
+  });
+
+  it('a brand’s event can’t reach another brand’s payout', async () => {
+    const victim = await paidPayout(TENANT, KEY_A, 'acct_brand_a');
+    const attacker = await connectAndConfirm(OTHER, KEY_B);
+    // Brand B makes a transfer in its own account naming brand A's payout.
+    const forged: FakeTransfer = {
+      id: 'tr_forged', amount: 4000, currency: 'usd', transfer_group: victim.payoutId,
+      metadata: { openpartner_payout_id: victim.payoutId }, amount_reversed: 4000, reversed: true,
+    };
+    fakeFor(KEY_B).transfers.push(forged);
+    const res = await deliver(attacker.id, 'account', 'whsec_account_bbbb', {
+      id: 'evt_f', type: 'transfer.reversed', data: { object: { id: 'tr_forged' } },
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.result).toBe('unknown_payout');
+    expect(await payoutOf(victim.payoutId)).toMatchObject({ status: 'paid', stripeTransferId: victim.transfer.id });
+  });
+
+  it('account.updated sets readiness from what Stripe says now, keeping where the account lives', async () => {
+    const conn = await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a', false);
+    const res = await deliver(conn.id, 'connect', 'whsec_connect_aaaa', {
+      id: 'evt_a', type: 'account.updated', account: partner.accountId, data: { object: { id: partner.accountId, payouts_enabled: false } },
+    });
+    expect(res.body.result).toBe('account_updated');
+    const stored = (await db(TABLES.Partner).where({ id: partner.id }).first()).metadata.stripe;
+    expect(stored).toMatchObject({ accountId: partner.accountId, payoutsEnabled: true, sourceAccountId: 'acct_brand_a' });
+  });
+
+  it('the daily re-read finds a reversal no event delivered', async () => {
+    const { payoutId, transfer } = await paidPayout(TENANT, KEY_A, 'acct_brand_a');
+    transfer.amount_reversed = 4000;
+    transfer.reversed = true;
+    expect(await sweepBrandStripeTransfers()).toMatchObject({ checked: 1, changed: 1 });
+    expect((await payoutOf(payoutId)).status).toBe('failed');
+    expect(await sweepBrandStripeTransfers()).toMatchObject({ changed: 0 });
+  });
+});
+
+// ---- Routes ---------------------------------------------------------------
+
+describe.skipIf(skipIntegration)('pay with Stripe: settings routes', () => {
+  it('connects, confirms the balance, reports it, and disconnects, never returning the key', async () => {
+    const before = await request(app).get('/config/brand-stripe').set(admin).expect(200);
+    expect(before.body).toMatchObject({ offered: true, connection: { connected: false } });
+    expect(before.body.permissions.map((p: { name: string }) => p.name)).toContain('Transfers');
+
+    const put = await request(app).put('/config/brand-stripe').set(admin).send({ key: KEY_A }).expect(200);
+    expect(put.body.connection).toMatchObject({ connected: true, stripeAccountId: 'acct_brand_a', balanceConfirmed: false });
+    expect(put.body.countries).toEqual(['US', 'GB', 'DE', 'CA']);
+    expect(JSON.stringify(put.body)).not.toContain(KEY_A);
+
+    const confirmed = await request(app).post('/config/brand-stripe/confirm-balance').set(admin).expect(200);
+    expect(confirmed.body.connection.balanceConfirmed).toBe(true);
+    const balance = await request(app).get('/config/brand-stripe/balance').set(admin).expect(200);
+    expect(balance.body.balance).toEqual([{ currency: 'USD', availableMinor: 12_000, committedMinor: 0 }]);
+
+    const gone = await request(app).delete('/config/brand-stripe').set(admin).expect(200);
+    expect(gone.body.connection).toMatchObject({ connected: false, status: 'disconnected' });
+  });
+
+  it('answers a bad key with what is wrong, not a server error', async () => {
+    const full = await request(app).put('/config/brand-stripe').set(admin).send({ key: 'sk_live_0123456789abcdefghij' });
+    expect(full.status).toBe(422);
+    expect(full.body.error).toBe('full_key_refused');
+    fakeFor(KEY_A).fail = credentialError(401);
+    const dead = await request(app).put('/config/brand-stripe').set(admin).send({ key: KEY_A });
+    expect(dead.status).toBe(422);
+    expect(dead.body.error).toBe('invalid_key');
+  });
+});
+
+describe.skipIf(skipIntegration)('pay with Stripe: partner onboarding', () => {
+  const links = { returnUrl: 'http://localhost:5673/connect?done=1', refreshUrl: 'http://localhost:5673/connect' };
+
+  async function unlinkedPartner(): Promise<string> {
+    const id = ulid();
+    await db(TABLES.Partner).insert({ id, tenantId: TENANT, email: `p${id}@example.test`, name: 'P' });
+    return id;
+  }
+
+  it('asks for a country the brand’s account can pay before creating anything', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    const id = await unlinkedPartner();
+    const status = await request(app).get(`/partners/${id}/connect/status`).set(admin).expect(200);
+    expect(status.body).toMatchObject({ connected: false, accountMode: 'standard', countryRequired: true, countries: ['US', 'GB', 'DE', 'CA'] });
+
+    expect((await request(app).post(`/partners/${id}/connect/start`).set(admin).send(links)).body.error).toBe('country_required');
+    const india = await request(app).post(`/partners/${id}/connect/start`).set(admin).send({ ...links, country: 'IN' });
+    expect(india.status).toBe(409);
+    expect(india.body.error).toBe('country_not_supported');
+    expect(fakeFor(KEY_A).accountsCreate).not.toHaveBeenCalled();
+  });
+
+  it('creates the account under the brand’s Stripe, not ready until Stripe says so', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    const id = await unlinkedPartner();
+    const res = await request(app).post(`/partners/${id}/connect/start`).set(admin).send({ ...links, country: 'GB' }).expect(200);
+    expect(res.body.url).toContain('stripe');
+    const f = fakeFor(KEY_A);
+    expect(f.accountsCreate.mock.calls[0]![0]).toMatchObject({ type: 'standard', country: 'GB' });
+    const partner = await db(TABLES.Partner).where({ id }).first();
+    expect(partner.stripeConnectAccountId).toMatch(/^acct_partner_/);
+    expect(partner.metadata.stripe).toMatchObject({
+      accountId: partner.stripeConnectAccountId, sourceAccountId: 'acct_brand_a', country: 'GB', payoutsEnabled: false,
+    });
+  });
+
+  it('replaces an account from before the brand connected, and keeps its id as history', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    const legacy = await seedPartner(TENANT, null);
+    expect((await request(app).get(`/partners/${legacy.id}/connect/status`).set(admin)).body.connected).toBe(false);
+    await request(app).post(`/partners/${legacy.id}/connect/start`).set(admin).send({ ...links, country: 'US' }).expect(200);
+    const partner = await db(TABLES.Partner).where({ id: legacy.id }).first();
+    expect(partner.stripeConnectAccountId).not.toBe(legacy.accountId);
+    expect(partner.metadata.stripe).toMatchObject({ sourceAccountId: 'acct_brand_a', payoutsEnabled: false, retiredAccountIds: [legacy.accountId] });
+  });
+
+  it('tells the partner payouts are unavailable while the brand’s key is refused', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    const id = await unlinkedPartner();
+    fakeFor(KEY_A).fail = credentialError(401);
+    const res = await request(app).post(`/partners/${id}/connect/start`).set(admin).send({ ...links, country: 'US' });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe('stripe_payouts_unavailable');
+    expect((await getBrandStripeConnection(db, TENANT))!.status).toBe('invalid');
+  });
+});

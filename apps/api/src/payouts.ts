@@ -74,7 +74,8 @@ import {
 } from '@openpartner/db';
 import { REVSHARE_FEE_BPS, type OpenPartnerMode } from './stripe.js';
 import { db as platformDb } from './db.js';
-import { connectAccountReady, connectNeedsFunding, resolvePayoutMethod } from './payout-method.js';
+import { connectAccountReady, connectAccountUnder, connectNeedsFunding, resolvePayoutMethod } from './payout-method.js';
+import { brandStripeOffered, payerFor, payingBrandStripe } from './brand-stripe.js';
 import { partnerPayoutHolds, type PayoutHoldReason } from './sanctions-screening.js';
 import { centsToStripeMinor, fromStripeMinor, majorToCents } from './stripe-amounts.js';
 import type { PayoutTransferMeta } from './payout-transfers.js';
@@ -228,9 +229,30 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
   // Grouped on the upper-cased code: commissions booked before ingest
   // normalised currencies can say "inr", and they are the same rupees as
   // "INR" — one balance, one payout.
+  // A hosted brand paying from its own Stripe account (brand-stripe.ts):
+  // its Connect payouts are direct transfers made with the brand's key,
+  // not funded ones. Only while the connection is working and the brand
+  // has confirmed it holds funds back; otherwise hosted Connect stays on
+  // the fail-closed guard below.
+  const brandStripe =
+    mode !== 'selfhost' && (await brandStripeOffered(platformDb)) ? await payingBrandStripe(db, tenantId) : null;
+  // The two hosted rails must never both hold a commission. Connecting is
+  // refused while funding is in motion; this is the planner's own check,
+  // independent of that one.
+  const notFunded = (qb: Knex.QueryBuilder): void => {
+    if (!brandStripe) return;
+    void qb.whereNotExists(
+      db(TABLES.HostedFundingAllocation)
+        .select(db.raw('1'))
+        .whereRaw(`"${TABLES.HostedFundingAllocation}"."commissionId" = "${TABLES.Commission}"."id"`)
+        .whereNotIn('state', ['released', 'canceled']),
+    );
+  };
+
   const groups = (await db(TABLES.Commission)
     .where({ tenantId, status: 'approved' })
     .whereNull('payoutId')
+    .modify(notFunded)
     .groupByRaw('"partnerId", upper("currency")')
     .select('partnerId', db.raw('upper("currency") as currency'))) as Array<{ partnerId: string; currency: string }>;
 
@@ -258,18 +280,27 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
   );
 
   for (const group of groups) {
-    const partner = await db<PartnerRow>(TABLES.Partner).where({ id: group.partnerId }).first();
-    if (!partner) continue;
+    const stored = await db<PartnerRow>(TABLES.Partner).where({ id: group.partnerId }).first();
+    if (!stored) continue;
+    // Under a brand's own Stripe, only an account onboarded under that
+    // account can be paid. Any other id on the row (one from before the
+    // brand connected) counts as no account: paid manually on `auto`,
+    // reported as not connected when Stripe is forced.
+    const partner: PartnerRow =
+      brandStripe && !connectAccountUnder(stored, brandStripe.stripeAccountId)
+        ? { ...stored, stripeConnectAccountId: null }
+        : stored;
 
     // Read the exact rows first and derive the total from them. The group
     // total and a later SELECT can disagree under READ COMMITTED (each
     // statement takes a fresh snapshot), and the transfer amount must
     // equal the sum of the commissions we actually claim — never a stale
     // aggregate.
-    const commissions = await db<CommissionRow>(TABLES.Commission)
+    const commissions = (await db<CommissionRow>(TABLES.Commission)
       .where({ partnerId: group.partnerId, status: 'approved' })
       .whereRaw('upper("currency") = ?', [group.currency])
-      .whereNull('payoutId');
+      .whereNull('payoutId')
+      .modify(notFunded)) as CommissionRow[];
     if (commissions.length === 0) continue;
     // Summed in hundredths, the storage precision, so the total is exact.
     const grossCents = commissions.reduce((s, c) => s + majorToCents(c.amount), 0);
@@ -294,7 +325,7 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
     }
 
     // Hosted Connect goes through the funding pipeline (below) or nowhere.
-    const fundedRail = method === 'stripe_connect' && connectNeedsFunding(mode);
+    const fundedRail = method === 'stripe_connect' && connectNeedsFunding(mode) && !brandStripe;
 
     // Preflight: a linked Connect account that hasn't finished onboarding
     // will 400 on transfers.create. Decide up front and take a path that
@@ -435,6 +466,7 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
         ...(canTransfer
           ? ({
               transferState: 'intent',
+              ...(brandStripe ? { payer: payerFor(brandStripe) } : {}),
               destinationAccountId: partner.stripeConnectAccountId!,
               amountMinor,
               mode,

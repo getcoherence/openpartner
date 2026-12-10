@@ -41,6 +41,7 @@ import type Stripe from 'stripe';
 import type { Knex } from 'knex';
 import { TABLES, type CommissionRow, type PartnerRow, type PayoutRow, type TenantRow } from '@openpartner/db';
 import { requireStripe } from './stripe.js';
+import { noteStripeFailure, PayerHeldError, stripeForPayout, type PayoutPayer } from './brand-stripe.js';
 import { payoutStatementUrl } from './portal-url.js';
 import { centsToStripeMinor, majorToCents, toStripeMinor } from './stripe-amounts.js';
 import { dispatchEvent } from './webhook-dispatcher.js';
@@ -108,6 +109,10 @@ export interface PayoutTransferMeta {
    *  next attempt gets a key Stripe has never seen. Absent = 0 = the
    *  original `payout_<id>`. */
   keyGeneration?: number;
+  /** Frozen at plan time: the Stripe account that pays. Absent = the
+   *  instance's own key. Every Stripe call for this payout uses the client
+   *  for exactly this account, or the payout is held (brand-stripe.ts). */
+  payer?: PayoutPayer;
   /** Frozen at plan time — the destination can't drift mid-flight. */
   destinationAccountId: string;
   /** Frozen at plan time; equals the sum of the claimed commissions, in
@@ -156,6 +161,9 @@ export interface PayoutTransferResult {
   canceled: Array<{ payoutId: string; reason: string }>;
   /** Left untouched this pass (cooldown, or another worker holds it). */
   skipped: number;
+  /** Left untouched because the brand's Stripe key can't be used right
+   *  now. Never paid from another account instead. */
+  held?: Array<{ payoutId: string; reason: string }>;
 }
 
 const OPEN_STATES: PayoutTransferState[] = ['intent', 'posted', 'reconcile_required'];
@@ -253,14 +261,22 @@ export async function executePayoutTransfers(
 
   if (intents.length === 0) return result;
 
-  const stripe = opts.stripe ?? requireStripe();
+  const instance = (): Stripe => opts.stripe ?? requireStripe();
   const now = opts.now ?? (() => new Date());
 
   for (const payout of intents) {
     result.processed += 1;
     try {
+      // The client for the account frozen on THIS payout. One pass can
+      // span tenants, and a brand's payout must never run on the
+      // instance's key or another brand's.
+      const { stripe } = await stripeForPayout(db, payout, instance);
       await advanceIntent(db, stripe, payout, now(), result);
     } catch (err) {
+      if (err instanceof PayerHeldError) {
+        (result.held ??= []).push({ payoutId: payout.id, reason: err.reason });
+        continue;
+      }
       // An intent that throws is left exactly as it was — the next tick
       // re-reads it. Never swallow it into a "failed" payout: we may not
       // know whether Stripe saw the request.
@@ -504,6 +520,7 @@ async function postTransfer(
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    await noteStripeFailure(stripe, err);
     if (isDefiniteStripeError(err)) {
       // Stripe answered with semantics that prove no transfer exists —
       // either the first POST was rejected outright, or this is a replay
@@ -1086,6 +1103,7 @@ export async function listTransferGroup(
       startingAfter = listed.data[listed.data.length - 1]!.id;
     }
   } catch (err) {
+    await noteStripeFailure(stripe, err);
     console.error(`[payouts] ${logContext} refused — listing failed`, err);
     return 'cannot_verify';
   }
@@ -1615,5 +1633,9 @@ export function isDefiniteStripeError(err: unknown): boolean {
   }
   if (typeof e?.statusCode !== 'number') return false;
   if (e.statusCode === 409 || e.statusCode === 429) return false;
+  // 401 and 403 are about the credential, not the request. A key revoked
+  // after an ambiguous POST proves nothing about that POST, and releasing
+  // the commissions would let a repaired key pay them a second time.
+  if (e.statusCode === 401 || e.statusCode === 403) return false;
   return e.statusCode >= 400 && e.statusCode < 500;
 }
