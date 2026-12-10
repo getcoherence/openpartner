@@ -151,14 +151,16 @@ export async function runPayoutsJob() {
     // (their commissions are already paid, so nothing re-announces them).
     // A tenant whose run threw never gets here and announces nothing.
     (tenantId, result) => {
-      if ('pendingNotifications' in result) dispatchPayoutNotifications(tenantId, result.pendingNotifications);
+      if ('pendingNotifications' in result) {
+        dispatchPayoutNotifications(tenantId, result.pendingNotifications, result.pendingCapNotice);
+      }
     },
   );
   // The notifications (one per commission) are stripped from the
   // returned summary, which the scheduler logs.
   const summary = planned.map((t) => {
     if (!t.result || !('pendingNotifications' in t.result)) return t;
-    const { pendingNotifications: _announced, ...result } = t.result;
+    const { pendingNotifications: _announced, pendingCapNotice: _capNotice, ...result } = t.result;
     return { ...t, result };
   });
   // The intents are durable too, so their transfers can be posted (audit

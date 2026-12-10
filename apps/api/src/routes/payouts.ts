@@ -103,12 +103,12 @@ payoutsRouter.post('/payouts/run', requireAuth, requireAdmin, async (req, res) =
   } catch (err) {
     console.error('[payouts] pre-run sanctions screening failed', err);
   }
-  const { pendingNotifications, ...result } = await withTenantTransaction(tenantId, (trx) =>
+  const { pendingNotifications, pendingCapNotice, ...result } = await withTenantTransaction(tenantId, (trx) =>
     runPayouts(trx, tenantId),
   );
   // The plan has committed, so its manual-rail payouts are real: announce
   // them now. A run that threw never gets here and announces nothing.
-  dispatchPayoutNotifications(tenantId, pendingNotifications);
+  dispatchPayoutNotifications(tenantId, pendingNotifications, pendingCapNotice);
   // Intents are committed now. Post their transfers on the privileged
   // pool (no transaction can span a Stripe call), scoped to this tenant
   // so an admin's click can't advance another tenant's payouts.
@@ -141,7 +141,7 @@ payoutsRouter.post('/payouts/run', requireAuth, requireAdmin, async (req, res) =
  * privileged pool like the transfers above, scoped to this tenant. No
  * foreign key holds a payout's partner, so a missing one is named null.
  */
-async function withPartnerNames(db: Knex, tenantId: string, result: Omit<PayoutRunResult, 'pendingNotifications'>) {
+async function withPartnerNames(db: Knex, tenantId: string, result: Omit<PayoutRunResult, 'pendingNotifications' | 'pendingCapNotice'>) {
   const ids = [
     ...new Set(
       [

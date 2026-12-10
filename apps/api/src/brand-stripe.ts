@@ -390,27 +390,73 @@ function monthKey(now: Date): string {
   return now.toISOString().slice(0, 7);
 }
 
-/** What this account has sent, or may still send, to partners this
- *  calendar month (UTC) in its default currency, in Stripe's integer form.
- *  A payout abandoned before Stripe saw it doesn't count; one that was
- *  sent and later reversed does. */
+/** One writer at a time per tenant for the cap check and the claim that
+ *  follows it, and for anything that adds or removes webhook endpoints. */
+export async function lockBrandStripe(trx: Knex.Transaction, tenantId: string, what: 'cap' | 'endpoints'): Promise<void> {
+  await trx.raw('select pg_advisory_xact_lock(hashtext(?))', [`brand-stripe-${what}:${tenantId}`]);
+}
+
+/**
+ * What counts against this calendar month (UTC), in the account's default
+ * currency and Stripe's integer form:
+ *
+ *  - every payout whose first send was this month (`sentMonth`, stamped
+ *    when the executor claims it) and that Stripe may have seen. One
+ *    abandoned before Stripe saw it doesn't count; one sent and later
+ *    reversed does, including a duplicate an operator had reversed;
+ *  - unless `sentOnly`, every payout planned and not yet sent, whatever
+ *    month it was planned in: it will be sent now.
+ */
 export async function brandStripeSentThisMonth(
   db: Knex,
   conn: Pick<BrandStripeConnectionRow, 'tenantId' | 'stripeAccountId' | 'defaultCurrency'>,
   now: Date = new Date(),
+  opts: { sentOnly?: boolean } = {},
 ): Promise<number> {
   if (!conn.defaultCurrency) return 0;
+  const month = monthKey(now);
   const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  const to = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+  const sent = `(
+    ("metadata"->>'sentMonth' = ? or ("metadata"->>'sentMonth' is null and "createdAt" >= ? and "createdAt" < ?))
+    and coalesce("metadata"->>'transferState', '') <> 'intent'
+    and ("status" <> 'failed' or "stripeTransferId" is not null
+      or ("metadata"->>'transferState') in ('posted','reconcile_required','duplicate_review')
+      or ("metadata"->>'moneySeen') = 'true')
+  )`;
+  const waiting = `(("metadata"->>'transferState') = 'intent' and "status" <> 'failed')`;
   const [row] = (await db(TABLES.Payout)
     .where({ tenantId: conn.tenantId })
-    .where('createdAt', '>=', from)
     .whereRaw(`("metadata"->'payer'->>'accountId') = ?`, [conn.stripeAccountId])
     .whereRaw(`upper("currency") = ?`, [conn.defaultCurrency.toUpperCase()])
-    .whereRaw(
-      `("status" <> 'failed' or "stripeTransferId" is not null or ("metadata"->>'transferState') in ('posted','reconcile_required','duplicate_review'))`,
-    )
+    .whereRaw(opts.sentOnly ? sent : `(${sent} or ${waiting})`, [month, from, to])
     .select(db.raw(`coalesce(sum(("metadata"->>'amountMinor')::bigint), 0) as total`))) as unknown as Array<{ total: string }>;
   return Number(row?.total ?? 0);
+}
+
+/**
+ * The executor's check, immediately before a payout's first send. The
+ * planner already held what didn't fit, but a cap can be set or lowered
+ * after planning, and a payout planned last month is sent this month.
+ * Call inside a transaction that holds `lockBrandStripe(trx, …, 'cap')`
+ * and claims the payout before it ends. True means: don't send.
+ */
+export async function brandStripeOverCap(trx: Knex.Transaction, payout: PayoutRow, now: Date = new Date()): Promise<boolean> {
+  const payer = payerOf(payout);
+  if (!payer || payer.kind !== 'brand') return false;
+  const conn = await getBrandStripeConnection(trx, payout.tenantId);
+  if (!conn || conn.stripeAccountId !== payer.accountId) return false;
+  if (conn.monthlyCapMinor == null || !conn.defaultCurrency) return false;
+  if (payout.currency.toUpperCase() !== conn.defaultCurrency.toUpperCase()) return false;
+  const amount = Number((payout.metadata as { amountMinor?: unknown } | null)?.amountMinor);
+  if (!Number.isFinite(amount)) return false;
+  const sent = await brandStripeSentThisMonth(trx, conn, now, { sentOnly: true });
+  return sent + amount > Number(conn.monthlyCapMinor);
+}
+
+/** The month a payout's first send belongs to. */
+export function brandStripeSentMonth(now: Date): string {
+  return monthKey(now);
 }
 
 /** How much of the cap is left this month, or null when there is no cap. */
@@ -432,12 +478,18 @@ export async function setBrandStripeCap(db: Knex, tenantId: string, cap: number 
   if (minor !== null && minor <= 0) throw new BrandStripeError('invalid_cap', 'Enter an amount above zero, or leave it empty for no cap.');
   await db(TABLES.BrandStripeConnection)
     .where({ id: conn.id, tenantId })
-    .update({ monthlyCapMinor: minor, capNotifiedFor: null, updatedAt: new Date() });
+    // capNotifiedFor stays: one email a calendar month, however often the
+    // cap is saved.
+    .update({ monthlyCapMinor: minor, updatedAt: new Date() });
   return brandStripeView(db, tenantId);
 }
 
-/** The planner held payouts back for the cap. The admins hear once a month. */
-export async function noteBrandStripeCapReached(db: Knex, conn: BrandStripeConnectionRow, now: Date = new Date()): Promise<void> {
+/** The planner held payouts back for the cap. Marks the month in the
+ *  planner's own transaction and returns the cap to mail about, or null
+ *  when the admins have already heard this month. The caller sends it with
+ *  `sendBrandStripeCapNotice` once that transaction has committed, so a
+ *  run that rolls back neither mails nor uses up the month's one email. */
+export async function noteBrandStripeCapReached(db: Knex, conn: BrandStripeConnectionRow, now: Date = new Date()): Promise<string | null> {
   const month = monthKey(now);
   const first = await db(TABLES.BrandStripeConnection)
     .where({ id: conn.id, tenantId: conn.tenantId })
@@ -445,9 +497,16 @@ export async function noteBrandStripeCapReached(db: Knex, conn: BrandStripeConne
       void qb.whereNull('capNotifiedFor').orWhereNot({ capNotifiedFor: month });
     })
     .update({ capNotifiedFor: month });
-  if (first === 0) return;
-  const cap = `${fromStripeMinor(Number(conn.monthlyCapMinor), conn.defaultCurrency).toFixed(2)} ${conn.defaultCurrency ?? ''}`.trim();
-  await alertBrandStripeAdmins(db, conn.tenantId, 'cap_reached', cap);
+  if (first === 0) return null;
+  return `${fromStripeMinor(Number(conn.monthlyCapMinor), conn.defaultCurrency).toFixed(2)} ${conn.defaultCurrency ?? ''}`.trim();
+}
+
+export async function sendBrandStripeCapNotice(tenantId: string, cap: string, platformDb: Knex = privilegedDb): Promise<void> {
+  try {
+    await alertBrandStripeAdmins(platformDb, tenantId, 'cap_reached', cap);
+  } catch (err) {
+    console.error('[brand-stripe] cap notice failed', err);
+  }
 }
 
 /** Call from any catch around a Stripe call on the payout rail. If the
@@ -793,6 +852,11 @@ export async function connectBrandStripe(
   platformDb: Knex,
   tenantId: string,
   input: { key: string; adminId?: string | null },
+  /** Runs work once the caller's transaction has COMMITTED. Removing the
+   *  endpoints of an account being left is such work: done inside the
+   *  save, a save that failed would keep the old connection with its
+   *  endpoints already gone from Stripe. */
+  defer: (fn: () => Promise<void>) => void = (fn) => void fn(),
 ): Promise<BrandStripeView> {
   // With the switch off nothing new is connected, but a brand already
   // connected can still replace a refused key for the SAME account:
@@ -818,6 +882,9 @@ export async function connectBrandStripe(
     throw new BrandStripeError('funding_active', 'This brand has hosted payout funding set up or in progress. It has to finish and be switched off first.');
   }
 
+  // After the lock, so endpoints a registration is saving right now are
+  // on the row this reads.
+  await lockBrandStripe(db, tenantId, 'endpoints');
   const existing = await getBrandStripeConnection(db, tenantId);
   const id = existing?.id ?? ulid();
   const probe = { id, tenantId } as BrandStripeConnectionRow;
@@ -873,11 +940,19 @@ export async function connectBrandStripe(
     // its balance confirmation. Another account starts over.
     const keepEndpoints = sameAccount && !!existing.accountEndpointId && !!existing.connectEndpointId;
     if (!keepEndpoints && existing.keyEnc && (existing.accountEndpointId || existing.connectEndpointId)) {
-      // Endpoints on the account being left, while its key still opens.
+      // Endpoints on the account being left, with the key that still
+      // opens it, once this save has committed.
       try {
-        await removeEndpoints(brandStripeClient(existing), existing);
+        const oldClient = brandStripeClient(existing);
+        defer(async () => {
+          try {
+            await removeEndpoints(oldClient, existing);
+          } catch {
+            // A refused key can't remove them.
+          }
+        });
       } catch {
-        // An unreadable or refused key can't remove them.
+        // An unreadable key can't remove them.
       }
     }
     await db(TABLES.BrandStripeConnection)
@@ -904,22 +979,34 @@ export async function connectBrandStripe(
  * Stripe has been told.
  */
 export async function ensureBrandStripeEndpoints(platformDb: Knex, tenantId: string): Promise<void> {
-  const conn = await getBrandStripeConnection(platformDb, tenantId);
-  if (!conn || conn.status !== 'active' || !conn.keyEnc) return;
-  if (conn.accountEndpointId && conn.connectEndpointId) return;
-  let client: Stripe;
+  const peek = await getBrandStripeConnection(platformDb, tenantId);
+  if (!peek || peek.status !== 'active' || !peek.keyEnc) return;
+  if (peek.accountEndpointId && peek.connectEndpointId) return;
+  let created: { client: Stripe; endpoints: Partial<BrandStripeConnectionRow> } | null = null;
   try {
-    client = brandStripeClient(conn);
-  } catch {
-    return;
+    // Under the lock a replace or disconnect takes before it reads the
+    // row: either it sees the endpoints saved here and removes them, or
+    // this waits for it and reads what it left. The two Stripe calls are
+    // inside the transaction for that reason; it writes one row.
+    await platformDb.transaction(async (trx) => {
+      await lockBrandStripe(trx, tenantId, 'endpoints');
+      const conn = await getBrandStripeConnection(trx, tenantId);
+      if (!conn || conn.status !== 'active' || !conn.keyEnc) return;
+      if (conn.accountEndpointId && conn.connectEndpointId) return;
+      const client = brandStripeClient(conn);
+      const endpoints = await registerEndpoints(client, conn);
+      created = { client, endpoints };
+      const saved = await trx(TABLES.BrandStripeConnection)
+        .where({ id: conn.id, keyVersion: conn.keyVersion, status: 'active' })
+        .update({ ...endpoints, updatedAt: new Date() });
+      if (saved === 0) throw new Error('connection changed');
+    });
+  } catch (err) {
+    // Not saved, so nothing may stay in Stripe.
+    const made = created as { client: Stripe; endpoints: Partial<BrandStripeConnectionRow> } | null;
+    if (made) await discardEndpoints(made.client, made.endpoints);
+    else console.error('[brand-stripe] endpoint registration failed', sanitizeStripeError(err));
   }
-  const endpoints = await registerEndpoints(client, conn);
-  const saved = await platformDb(TABLES.BrandStripeConnection)
-    .where({ id: conn.id, keyVersion: conn.keyVersion, status: 'active' })
-    .whereNull('accountEndpointId')
-    .update({ ...endpoints, updatedAt: new Date() });
-  // Replaced, disconnected or done by another worker meanwhile.
-  if (saved === 0) await discardEndpoints(client, endpoints);
 }
 
 /** The admin confirms the brand keeps money in its Stripe balance for
@@ -942,6 +1029,7 @@ export async function disconnectBrandStripe(db: Knex.Transaction, tenantId: stri
   if (!(await tryTenantPayoutLock(db, tenantId))) {
     throw new BrandStripeError('busy', 'A payout run is in progress. Try again in a moment.');
   }
+  await lockBrandStripe(db, tenantId, 'endpoints');
   const conn = await getBrandStripeConnection(db, tenantId);
   if (!conn || conn.status === 'disconnected') throw new BrandStripeError('not_connected', 'Stripe is not connected.');
   if ((await openBrandPayouts(db, tenantId)) > 0) {

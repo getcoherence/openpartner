@@ -26,6 +26,7 @@ import {
   __setBrandStripeClientFactoryForTests,
   brandStripeReaches,
   brandStripeSentThisMonth,
+  sendBrandStripeCapNotice,
   brandStripeView,
   partnerOnBrandRail,
   confirmBrandStripeBalance,
@@ -215,7 +216,13 @@ const connect = async (tenantId: string, key: string) => {
   await ensureBrandStripeEndpoints(db, tenantId);
   return brandStripeView(db, tenantId);
 };
-const plan = (tenantId: string) => db.transaction((trx) => runPayouts(trx, tenantId));
+// As the route and the scheduler do: the cap email goes out only once the
+// run has committed.
+const plan = async (tenantId: string) => {
+  const run = await db.transaction((trx) => runPayouts(trx, tenantId));
+  if (run.pendingCapNotice) await sendBrandStripeCapNotice(tenantId, run.pendingCapNotice, db);
+  return run;
+};
 
 async function connectAndConfirm(tenantId: string, key: string): Promise<BrandStripeConnectionRow> {
   await connect(tenantId, key);
@@ -226,7 +233,7 @@ async function connectAndConfirm(tenantId: string, key: string): Promise<BrandSt
 const payoutOf = async (id: string) =>
   (await db(TABLES.Payout).where({ id }).first()) as {
     id: string; status: string; stripeTransferId: string | null;
-    metadata: { transferState?: string; payer?: { kind: string; accountId: string }; reversal?: unknown; lastError?: string };
+    metadata: { transferState?: string; payer?: { kind: string; accountId: string }; reversal?: unknown; lastError?: string; sentMonth?: string };
   };
 
 const TABLES_TO_CLEAN = [
@@ -794,6 +801,10 @@ describe.skipIf(skipIntegration)('pay with Stripe: cap, alerts and cleanup', () 
     // A second run the same month holds it again and sends no second email.
     expect((await plan(TENANT)).heldForCap).toHaveLength(1);
     expect(sent.filter((m) => m.subject.includes('monthly cap'))).toHaveLength(1);
+    // Saving the cap again doesn't buy another email this month.
+    await setBrandStripeCap(db, TENANT, 50);
+    expect((await plan(TENANT)).heldForCap).toHaveLength(1);
+    expect(sent.filter((m) => m.subject.includes('monthly cap'))).toHaveLength(1);
 
     // Raising the cap lets it go.
     await setBrandStripeCap(db, TENANT, null);
@@ -835,10 +846,13 @@ describe.skipIf(skipIntegration)('pay with Stripe: cap, alerts and cleanup', () 
     expect(endpoints).not.toHaveBeenCalled();
     expect(await getBrandStripeConnection(db, TENANT)).toBeNull();
 
-    // Over the route: saved, then registered, and the response shows them.
+    // Over the route: saved, then registered. The response was written
+    // before that, so the next read is the one that shows them.
     const res = await request(app).put('/config/brand-stripe').set(admin).send({ key: KEY_A }).expect(200);
     expect(endpoints).toHaveBeenCalledTimes(2);
-    expect(res.body.connection.connected).toBe(true);
+    expect(res.body.connection).toMatchObject({ connected: true, webhookError: null });
+    const read = await request(app).get('/config/brand-stripe').set(admin).expect(200);
+    expect(read.body.connection).toMatchObject({ connected: true, webhooks: true });
     expect((await getBrandStripeConnection(db, TENANT))!.connectEndpointId).toBeTruthy();
     // Nothing to do a second time.
     await ensureBrandStripeEndpoints(db, TENANT);
@@ -864,6 +878,90 @@ describe.skipIf(skipIntegration)('pay with Stripe: cap, alerts and cleanup', () 
     f.transfers.push({ ...f.transfers[0]!, id: 'tr_late_duplicate' });
     expect(await sweepBrandStripeTransfers()).toMatchObject({ checked: 1, orphans: 1 });
     expect((await payoutOf(payoutId)).status).toBe('paid');
+  });
+
+  it('a cap set after planning still stops the send, and the commission waits for the next run', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    await seedApproved(TENANT, partner.id, '40.00');
+    const payoutId = (await plan(TENANT)).payouts[0]!.payoutId;
+    await setBrandStripeCap(db, TENANT, 10);
+    const pass = await executePayoutTransfers(db, { tenantId: TENANT, stripe: instanceStripe().stripe });
+    expect(pass.canceled).toEqual([{ payoutId, reason: 'over_monthly_cap' }]);
+    expect(fakeFor(KEY_A).transfers).toHaveLength(0);
+    expect(await db(TABLES.Commission).where({ tenantId: TENANT, partnerId: partner.id }).first()).toMatchObject({ status: 'approved', payoutId: null });
+    // The next run holds it instead of planning it again.
+    const next = await plan(TENANT);
+    expect(next.payouts).toHaveLength(0);
+    expect(next.heldForCap).toHaveLength(1);
+  });
+
+  it('counts a send in the month it went out, and a payout still waiting whatever month it was planned', async () => {
+    const conn = await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    await seedApproved(TENANT, partner.id, '40.00');
+    const payoutId = (await plan(TENANT)).payouts[0]!.payoutId;
+    // Planned last month, not sent yet: it will go out now, so it counts now.
+    await db(TABLES.Payout).where({ id: payoutId }).update({ createdAt: new Date(Date.now() - 40 * 86_400_000) });
+    expect(await brandStripeSentThisMonth(db, conn)).toBe(4000);
+    expect(await brandStripeSentThisMonth(db, conn, new Date(), { sentOnly: true })).toBe(0);
+    await executePayoutTransfers(db, { tenantId: TENANT, stripe: instanceStripe().stripe });
+    expect((await payoutOf(payoutId)).metadata.sentMonth).toBe(new Date().toISOString().slice(0, 7));
+    expect(await brandStripeSentThisMonth(db, conn, new Date(), { sentOnly: true })).toBe(4000);
+    // Next month starts from zero.
+    const next = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 2));
+    expect(await brandStripeSentThisMonth(db, conn, next)).toBe(0);
+    // A duplicate an operator had reversed ends failed with no transfer on
+    // the row. Its money still left the account this month.
+    await db(TABLES.Payout)
+      .where({ id: payoutId })
+      .update({
+        status: 'failed',
+        stripeTransferId: null,
+        metadata: db.raw(`"metadata" || ?::jsonb`, [JSON.stringify({ transferState: 'canceled', moneySeen: true })]),
+      });
+    expect(await brandStripeSentThisMonth(db, conn)).toBe(4000);
+    await db(TABLES.Payout)
+      .where({ id: payoutId })
+      .update({ metadata: db.raw(`"metadata" - 'moneySeen'`) });
+    expect(await brandStripeSentThisMonth(db, conn)).toBe(0);
+  });
+
+  it('the daily re-read stays quiet about a surplus transfer that was reversed in full', async () => {
+    await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    await seedApproved(TENANT, partner.id);
+    await plan(TENANT);
+    await executePayoutTransfers(db, { tenantId: TENANT, stripe: instanceStripe().stripe });
+    const f = fakeFor(KEY_A);
+    const first = f.transfers[0]!;
+    f.transfers.push({ ...first, id: 'tr_reversed_surplus', reversed: true, amount_reversed: first.amount });
+    expect(await sweepBrandStripeTransfers()).toMatchObject({ checked: 1, orphans: 0 });
+  });
+
+  it('leaves the old account’s endpoints alone until the new connection has saved', async () => {
+    await connect(TENANT, KEY_A);
+    const del = fakeFor(KEY_A).stripe.webhookEndpoints.del as ReturnType<typeof vi.fn>;
+    const before = await getBrandStripeConnection(db, TENANT);
+    const deferred: Array<() => Promise<void>> = [];
+    await expect(
+      db.transaction(async (trx) => {
+        await connectBrandStripe(trx, db, TENANT, { key: KEY_B }, (fn) => deferred.push(fn));
+        throw new Error('the save failed');
+      }),
+    ).rejects.toThrow('the save failed');
+    // Rolled back: account A is still connected and its endpoints still exist.
+    expect(del).not.toHaveBeenCalled();
+    expect(await getBrandStripeConnection(db, TENANT)).toMatchObject({
+      stripeAccountId: before!.stripeAccountId,
+      accountEndpointId: before!.accountEndpointId,
+    });
+    // Saved: only then are they removed.
+    deferred.length = 0;
+    await db.transaction((trx) => connectBrandStripe(trx, db, TENANT, { key: KEY_B }, (fn) => deferred.push(fn)));
+    expect(del).not.toHaveBeenCalled();
+    for (const fn of deferred) await fn();
+    expect(del).toHaveBeenCalledTimes(2);
   });
 
   it('the rule the hold listing and the planner share: only an account the brand’s Stripe can pay counts as Stripe', () => {

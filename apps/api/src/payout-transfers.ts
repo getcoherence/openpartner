@@ -45,6 +45,9 @@ import {
   isAccountGone,
   noteStripeFailure,
   PayerHeldError,
+  brandStripeOverCap,
+  brandStripeSentMonth,
+  lockBrandStripe,
   recordAccountRead,
   redactStripeSecrets,
   stripeForPayout,
@@ -474,15 +477,33 @@ async function advanceIntent(
     // Fenced on the epoch we observed: a worker resuming from a stale
     // scan could otherwise win this CAS against a row that has since been
     // reconciled and re-armed, then post under the OLD generation.
-    const moved = await casTransferState(
-      db,
-      payout.id,
-      'intent',
-      'posted',
-      { postedAt: now.toISOString(), leaseAt: now.toISOString(), attempts: (meta.attempts ?? 0) + 1 },
-      {},
-      { keyGeneration: generation },
-    );
+    // The cap is checked and the payout claimed under one lock, so two
+    // workers can't each see room for their own payout. `sentMonth` is the
+    // month this send counts against, whenever it was planned.
+    const intent = payout;
+    const claim = await db.transaction(async (trx) => {
+      await lockBrandStripe(trx, intent.tenantId, 'cap');
+      if (await brandStripeOverCap(trx, intent, now)) return 'over_cap' as const;
+      return casTransferState(
+        trx,
+        intent.id,
+        'intent',
+        'posted',
+        {
+          postedAt: now.toISOString(),
+          leaseAt: now.toISOString(),
+          attempts: (meta.attempts ?? 0) + 1,
+          sentMonth: brandStripeSentMonth(now),
+        },
+        {},
+        { keyGeneration: generation },
+      );
+    });
+    if (claim === 'over_cap') {
+      await cancelIntent(db, payout, 'over_monthly_cap', result);
+      return;
+    }
+    const moved = claim;
     if (!moved) return; // another worker claimed it, or our epoch is stale
     payout = moved;
     meta = payout.metadata as unknown as PayoutTransferMeta;
@@ -975,7 +996,10 @@ async function markDuplicateReview(
     payout.id,
     ['posted', 'reconcile_required'],
     'duplicate_review',
-    { lastError: reason.slice(0, 500) },
+    // moneySeen: transfers exist on Stripe for this payout. It keeps
+    // counting against a brand's monthly cap even if every one of them is
+    // later reversed and the payout ends failed.
+    { lastError: reason.slice(0, 500), moneySeen: true },
     { status: 'failed' },
     { keyGeneration: generation },
   );

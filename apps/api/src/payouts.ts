@@ -79,6 +79,7 @@ import {
   brandStripeCapLeft,
   brandStripeOffered,
   noteBrandStripeCapReached,
+  sendBrandStripeCapNotice,
   partnerOnBrandRail,
   payerFor,
   payingBrandStripe,
@@ -159,6 +160,10 @@ export interface PayoutRunResult {
    *  drops them if it rolls back. Keep them out of responses and job logs
    *  (one entry per commission). */
   pendingNotifications: PendingPayoutNotification[];
+  /** The brand's monthly Stripe cap held payouts back and its admins
+   *  haven't heard this month: the cap, to mail once the run commits
+   *  (`dispatchPayoutNotifications`). */
+  pendingCapNotice?: string;
 }
 
 /** A manual-rail payout's webhooks: payout.created, plus commission.paid
@@ -182,7 +187,9 @@ export interface PendingPayoutNotification {
 export function dispatchPayoutNotifications(
   tenantId: string,
   pending: readonly PendingPayoutNotification[],
+  capNotice?: string,
 ): void {
+  if (capNotice) void sendBrandStripeCapNotice(tenantId, capNotice);
   for (const { payout, commissions } of pending) {
     dispatchEvent(tenantId, 'payout.created', payout);
     void dispatchCommissionEvents(tenantId, 'commission.paid', commissions, { payoutId: payout.payoutId });
@@ -686,7 +693,8 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
   }
 
   // The cap held something back: the brand's admins hear once a month.
-  if (heldForCap.length > 0 && brandStripe) await noteBrandStripeCapReached(db, brandStripe);
+  const pendingCapNotice =
+    heldForCap.length > 0 && brandStripe ? await noteBrandStripeCapReached(db, brandStripe) : null;
 
   return {
     runId,
@@ -698,5 +706,6 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
     heldForCompliance,
     ...(heldForCap.length > 0 ? { heldForCap } : {}),
     pendingNotifications,
+    ...(pendingCapNotice ? { pendingCapNotice } : {}),
   };
 }

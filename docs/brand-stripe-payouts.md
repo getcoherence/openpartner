@@ -404,6 +404,18 @@ monthly cap exists, and the routes are in the OpenAPI spec. The brand
 guide and the site copy are a draft on the marketing site, to merge when
 the switch goes on.
 
+A third review (Dec 10, of that batch) found nine defects, all fixed: the
+cap is checked again under a lock right before a payout's first send, so a
+cap set or lowered after planning holds (the intent is canceled and its
+commissions wait); a send counts in the month it went out (`sentMonth`),
+and a payout still waiting counts now, whatever month it was planned; a
+duplicate an operator had reversed keeps counting (`moneySeen`); saving
+the cap no longer resets the month's one email, and that email goes out
+only after the run commits; registering, replacing and disconnecting
+endpoints take one lock, and an account being left keeps its endpoints
+until the new connection has saved; the daily re-read pages through a
+whole group and ignores a surplus transfer already reversed in full.
+
 Still open from that review, all older than this feature: the direct
 executor's replay of an ambiguous POST relies on a local clock against
 Stripe's 24-hour key retention (it keeps a one-hour margin); a 403 that is

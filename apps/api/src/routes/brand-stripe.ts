@@ -88,7 +88,9 @@ brandStripeRouter.put('/config/brand-stripe', requireAuth, requireAdmin, async (
   if (!body.success) return res.status(400).json({ error: 'invalid_body', detail: body.error.flatten() });
   try {
     const adminId = req.principal?.role === 'admin' && req.principal.source === 'session' ? req.principal.adminId : null;
-    await connectBrandStripe(db as Knex.Transaction, privilegedDb, tenantId, { key: body.data.key, adminId });
+    await connectBrandStripe(db as Knex.Transaction, privilegedDb, tenantId, { key: body.data.key, adminId }, (fn) =>
+      afterCommit(req, 'brand-stripe old endpoints', fn),
+    );
     // Stripe is told about endpoints only once the connection is saved.
     afterCommit(req, 'brand-stripe endpoints', () => ensureBrandStripeEndpoints(privilegedDb, tenantId));
     res.setHeader('Cache-Control', 'no-store');

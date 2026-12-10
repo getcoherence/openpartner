@@ -40,12 +40,14 @@ import {
   PayerHeldError,
   brandStripeClient,
   ensureBrandStripeEndpoints,
+  getBrandStripeConnection,
   isCredentialError,
   noteStripeFailure,
   openEndpointSecret,
   payerOf,
   sanitizeStripeError,
 } from '../brand-stripe.js';
+import { listTransferGroup } from '../payout-transfers.js';
 import { withTenantTransaction } from '../tenancy.js';
 import { handleConnectEvent } from './stripe-webhook.js';
 
@@ -219,10 +221,26 @@ export async function sweepBrandStripeTransfers(opts: { days?: number; limit?: n
           // The whole group, not only the transfer on the row: a POST that
           // landed late, after the payout was settled some other way, is a
           // second transfer nothing else would ever look at.
-          const group = await stripe.transfers.list({ transfer_group: payout.id, limit: 100 });
+          const group = await listTransferGroup(stripe, payout.id, `brand sweep of ${payout.id}`);
+          if (group === 'cannot_verify') {
+            // An incomplete group proves nothing. A refused key ends the
+            // pass for this connection (the listing has marked it).
+            out.skipped += 1;
+            const nowConn = await getBrandStripeConnection(privilegedDb, conn.tenantId);
+            if (!nowConn || nowConn.status !== 'active') {
+              dead = true;
+              break;
+            }
+            continue;
+          }
           out.checked += 1;
-          for (const transfer of group.data) {
+          for (const transfer of group) {
             if (transfer.id !== payout.stripeTransferId) {
+              // A sibling with nothing left in it moved no money: the
+              // surplus half of a duplicate an operator already reversed.
+              // Raising it again every day would bury a real alarm.
+              const back = Number(transfer.amount_reversed ?? 0);
+              if (transfer.reversed === true || (back > 0 && back >= Number(transfer.amount))) continue;
               // Exactly what the missed transfer.created event would have
               // done: an open intent takes it in its stride, a settled
               // payout raises the orphan alarm for an operator.
@@ -235,7 +253,7 @@ export async function sweepBrandStripeTransfers(opts: { days?: number; limit?: n
             if (reversedNow === 0 && !fully) continue;
             // Already recorded: nothing to apply.
             const recorded = (payout.metadata as { reversal?: { transferId?: string; amountReversedMinor?: number } } | null)?.reversal;
-            const seen = recorded?.transferId === transfer.id ? Number(recorded.amountReversedMinor ?? 0) : 0;
+            const seen = recorded?.transferId === transfer.id ? Number(recorded?.amountReversedMinor ?? 0) : 0;
             if (seen >= reversedNow && (!fully || payout.status === 'failed')) continue;
             await applyBrandTransfer(conn, transfer, 'transfer.updated', stripe);
             out.changed += 1;
