@@ -350,6 +350,32 @@ and the daily re-read), and the payer-aware changes in `payouts.ts`,
 Portal: `pages/admin/BrandStripeCard.tsx`, the country picker in
 `pages/Connect.tsx`.
 
+### Sandbox (Dec 11)
+
+A brand can try the connection with a **test-mode** restricted key before
+trusting it with money: `apps/api/src/brand-stripe-sandbox.ts`,
+`routes/brand-stripe-sandbox.ts`, table `BrandStripeSandbox`, and the Sandbox
+row on the card.
+
+- It is a separate table and module on purpose. Nothing that plans or sends
+  a payout reads it, so a test key can never pay a payout, and a test writes
+  no Payout, Commission or Partner row and counts towards no fee or cap. The
+  live connection still refuses a test key in production; the sandbox
+  refuses a live key everywhere.
+- What a test proves, in order: the key has the permissions (the same check
+  as a live key), Stripe accepts the two webhook endpoints (on their own
+  path, `/webhooks/brand-stripe-sandbox/:id/:kind`), a Standard connected
+  account can be created, a transfer to it goes through, and Stripe delivers
+  that transfer's event here.
+- One fixed transfer (1 unit of the account's default currency) to the one
+  test account the sandbox created. No route takes an amount or a
+  destination.
+- A live-mode event is never accepted on the sandbox path, and a delivery
+  can only change the sandbox row's own test status.
+- It does not rehearse a payout run over the brand's real partners: their
+  live Stripe accounts do not exist in the brand's test data.
+- Not exported (a credential and test state), and deleted on disconnect.
+
 | Section | Built | Not built |
 |---|---|---|
 | 1 Payer identity | `Payout.metadata.payer` frozen on the intent; every executor and recovery call resolves its client from it; held, never a fallback; the platform's own account and an account already backing another brand are refused | |
