@@ -681,7 +681,7 @@ doesn't keep is worse than a documented gap.
 
 **Never exported** (credentials, platform-operational state, or delivery
 logs — not customer data):
-`Session`, `MagicLinkToken`, `ApiKey`, `ConversionPostbackToken`, `TenantStripeConnection`, `PaypalConnection`, `PaypalPayoutBatch`, `Admin`, `PlatformSession`,
+`Session`, `MagicLinkToken`, `ApiKey`, `ConversionPostbackToken`, `TenantStripeConnection`, `BrandStripeConnection`, `PaypalConnection`, `PaypalPayoutBatch`, `Admin`, `PlatformSession`,
 `PlatformSessionBundle`, `PlatformAdmin`, `PlatformAdminSession`,
 `PlatformAuditLog`, `SignupBlocklist`, `WebhookDelivery`, `NetworkOutbox`,
 `StripeWebhookInbox`, `LocationDeclaration`, `SanctionsScreening`,
@@ -772,6 +772,14 @@ own `STRIPE_SECRET_KEY` is the connection. What the connection *recorded* is
 in the bundle as ordinary raw `Event` rows (tagged `metadata.via =
 'stripe_app'`, with the Stripe account id), and those re-derive on any
 instance like every other Event.
+
+`BrandStripeConnection` (Dec 2026) holds a hosted brand's restricted Stripe
+key for paying partners ([brand-stripe-payouts.md](brand-stripe-payouts.md)):
+a credential for one deployment, never exported. The Stripe account that
+paid each payout is on the payout itself (`Payout.metadata.payer`), which
+is. An imported payout still open under a brand's account is held on the
+new install until that account is connected there; it is never sent with
+the install's own key.
 
 `PaypalConnection` and `PaypalPayoutBatch` (Oct 2026) are the same kind of
 thing for Pay with PayPal ([paypal-payouts.md](paypal-payouts.md)): the

@@ -20,6 +20,7 @@
  * to show, so revoke keeps working.
  */
 
+import { onboardingBrandStripe } from '../brand-stripe.js';
 import { Router } from 'express';
 import { z } from '../zod.js';
 import type Stripe from 'stripe';
@@ -122,6 +123,12 @@ fundingRouter.post('/billing/funding/setup', requireAuth, requireAdmin, async (r
   const state = await getTenantBillingState(db, tenantId);
   if (state.mode === 'selfhost') return res.status(400).json({ error: 'no_billing_in_selfhost' });
   if (!fundingEnabled()) return res.status(409).json(FUNDING_NOT_ENABLED);
+  // The two hosted rails never both hold a brand's commissions
+  // (docs/brand-stripe-payouts.md). A brand paying from its own Stripe
+  // disconnects that first.
+  if (await onboardingBrandStripe(db, tenantId)) {
+    return res.status(409).json({ error: 'brand_stripe_connected', detail: 'This brand pays partners from its own Stripe account. Disconnect it before setting up commission funding.' });
+  }
   if (!state.stripeCustomerId || !state.stripeSubscriptionId) {
     return res.status(409).json({
       error: 'subscription_required',
@@ -157,6 +164,12 @@ fundingRouter.post('/billing/funding/complete', requireAuth, requireAdmin, async
   const { db, tenantId } = tenantOf(req);
   // A setup started before the flag was pulled records nothing.
   if (!fundingEnabled()) return res.status(409).json(FUNDING_NOT_ENABLED);
+  // The two hosted rails never both hold a brand's commissions
+  // (docs/brand-stripe-payouts.md). A brand paying from its own Stripe
+  // disconnects that first.
+  if (await onboardingBrandStripe(db, tenantId)) {
+    return res.status(409).json({ error: 'brand_stripe_connected', detail: 'This brand pays partners from its own Stripe account. Disconnect it before setting up commission funding.' });
+  }
   const body = z.object({ sessionId: z.string().min(1) }).safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'invalid_body', detail: body.error.flatten() });
 
