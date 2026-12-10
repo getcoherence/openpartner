@@ -109,9 +109,32 @@ connectRouter.post(
         throw err;
       }
       accountId = account.id;
+      // Only while still unlinked. Two starts can race: the idempotency key
+      // hands both the same account, and the slower one must not reset
+      // readiness the first has since earned.
       await db<PartnerRow>(TABLES.Partner)
         .where({ id: partner.id, tenantId })
-        .update({ stripeConnectAccountId: accountId, updatedAt: new Date() });
+        .whereNull('stripeConnectAccountId')
+        .update({
+          stripeConnectAccountId: accountId,
+          // Readiness is stored beside the id, so it goes with it: whatever
+          // an earlier account had earned says nothing about this one.
+          metadata: db.raw(`jsonb_set(coalesce("metadata", '{}'::jsonb), '{stripe}', ?::jsonb, true)`, [
+            JSON.stringify({
+              accountId,
+              chargesEnabled: false,
+              payoutsEnabled: false,
+              detailsSubmitted: false,
+              updatedAt: new Date().toISOString(),
+            }),
+          ]),
+          updatedAt: new Date(),
+        });
+      const linked = await db<PartnerRow>(TABLES.Partner)
+        .where({ id: partner.id, tenantId })
+        .first('stripeConnectAccountId');
+      // A concurrent start linked first. Its account is the partner's.
+      if (linked?.stripeConnectAccountId) accountId = linked.stripeConnectAccountId;
     } else {
       // The saved account's type controls its onboarding even if the admin
       // has since selected a different type for new partners.

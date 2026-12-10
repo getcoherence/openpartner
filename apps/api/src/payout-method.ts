@@ -26,6 +26,36 @@ export function resolvePayoutMethod(
   return partner.stripeConnectAccountId ? 'stripe_connect' : 'manual';
 }
 
+/** `Partner.metadata.stripe`: what Stripe last said about the partner's
+ *  connected account (routes/stripe-webhook.ts, `account.updated`). */
+export interface PartnerStripeReadiness {
+  /** The account this describes. Absent on rows written before it was
+   *  recorded. */
+  accountId?: string;
+  chargesEnabled?: boolean;
+  payoutsEnabled?: boolean;
+  detailsSubmitted?: boolean;
+  /** `created` of the event it came from, in seconds. */
+  eventCreated?: number;
+  updatedAt?: string;
+}
+
+/**
+ * Whether a transfer may go to the partner's connected account: the account
+ * is linked and Stripe has said payouts are enabled on *that* account.
+ *
+ * Stripe accepts a transfer to an account nobody has onboarded, so this is
+ * the only gate. The readiness is tied to the account id because it is
+ * stored beside it, not on it: if the id ever changes, what was true of the
+ * old account says nothing about the new one.
+ */
+export function connectAccountReady(partner: Pick<PartnerRow, 'stripeConnectAccountId' | 'metadata'>): boolean {
+  if (!partner.stripeConnectAccountId) return false;
+  const readiness = (partner.metadata as { stripe?: PartnerStripeReadiness } | null)?.stripe;
+  if (readiness?.payoutsEnabled !== true) return false;
+  return readiness.accountId === undefined || readiness.accountId === partner.stripeConnectAccountId;
+}
+
 /**
  * Whether a Connect payout for a tenant in this billing mode has to go
  * through hosted funding (payouts.ts, "HOSTED CONNECT = FUNDED FLOW OR

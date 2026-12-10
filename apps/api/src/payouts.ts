@@ -74,7 +74,7 @@ import {
 } from '@openpartner/db';
 import { REVSHARE_FEE_BPS, type OpenPartnerMode } from './stripe.js';
 import { db as platformDb } from './db.js';
-import { connectNeedsFunding, resolvePayoutMethod } from './payout-method.js';
+import { connectAccountReady, connectNeedsFunding, resolvePayoutMethod } from './payout-method.js';
 import { partnerPayoutHolds, type PayoutHoldReason } from './sanctions-screening.js';
 import { centsToStripeMinor, fromStripeMinor, majorToCents } from './stripe-amounts.js';
 import type { PayoutTransferMeta } from './payout-transfers.js';
@@ -301,8 +301,7 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
     // doesn't optimistically mark commissions paid — the previous design
     // rolled commissions back on failure but the Payout row was already
     // committed, and webhooks fired before the outcome was known.
-    const stripeMeta = (partner.metadata as { stripe?: { payoutsEnabled?: boolean } }).stripe;
-    const payoutsReady = stripeMeta?.payoutsEnabled === true;
+    const payoutsReady = connectAccountReady(partner);
     const canTransfer = method === 'stripe_connect' && partner.stripeConnectAccountId && payoutsReady;
     const onboardingIncomplete =
       method === 'stripe_connect' && partner.stripeConnectAccountId && !payoutsReady;
@@ -377,8 +376,7 @@ export async function runPayouts(db: Knex, tenantId: string): Promise<PayoutRunR
       // Connect-readiness preflight applies to funding too — a partner
       // who can't receive transfers shouldn't have money collected for
       // them (it would strand as a residual, spec §7).
-      const meta = (partner.metadata as { stripe?: { payoutsEnabled?: boolean } }).stripe;
-      const transferReady = !!partner.stripeConnectAccountId && meta?.payoutsEnabled === true;
+      const transferReady = connectAccountReady(partner);
       if (fundingEnabled() && transferReady) {
         fundingCandidates.push({
           currency: group.currency,

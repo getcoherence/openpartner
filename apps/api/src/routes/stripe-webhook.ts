@@ -58,6 +58,8 @@ import {
   type RefundAnnouncements,
   type RefundedShare,
 } from '../refunds.js';
+import type { PartnerStripeReadiness } from '../payout-method.js';
+import type { PayoutReversalMeta } from '../clawback-netting.js';
 
 const stripeKey = process.env.STRIPE_SECRET_KEY;
 
@@ -781,6 +783,27 @@ async function refreshTenantInvoices(
   return !!overdue;
 }
 
+/**
+ * `Payout.metadata.reversal` for a transfer event: how much of the payout's
+ * transfer has been reversed, in Stripe's integer form. Never less than
+ * what an earlier event for the same transfer recorded.
+ */
+function reversalRecord(
+  payout: Pick<PayoutRow, 'metadata'> | undefined,
+  transfer: Stripe.Transfer,
+  full: boolean,
+): PayoutReversalMeta {
+  const prev = (payout?.metadata as { reversal?: Partial<PayoutReversalMeta> } | null | undefined)?.reversal;
+  const before = prev?.transferId === transfer.id ? Number(prev.amountReversedMinor ?? 0) : 0;
+  const transferAmountMinor = Number(transfer.amount);
+  const now = full ? transferAmountMinor : Number(transfer.amount_reversed ?? 0);
+  return {
+    transferId: transfer.id,
+    transferAmountMinor,
+    amountReversedMinor: Math.min(Math.max(before, now), transferAmountMinor),
+  };
+}
+
 // Connect-side events. These don't produce attribution Events — they update
 // Partner (onboarding progress) and Payout (transfer resolution) rows.
 async function handleConnectEvent(
@@ -800,23 +823,42 @@ async function handleConnectEvent(
       // own metadata, so selecting the partner from
       // account.metadata.openpartner_partner_id would let one partner
       // re-point another's stripeConnectAccountId and hijack their payouts.
-      const target = await trx<PartnerRow>(TABLES.Partner)
+      const target = (await trx<PartnerRow>(TABLES.Partner)
         .where({ tenantId, stripeConnectAccountId: account.id })
-        .first(['id']);
+        .forUpdate()
+        .first(['id', 'metadata'])) as Pick<PartnerRow, 'id' | 'metadata'> | undefined;
       if (!target) return 'account_updated_unlinked_account';
+      // Stripe doesn't deliver in order. An older snapshot of the same
+      // account must not undo a newer one, or a delayed "payouts enabled"
+      // would re-open an account Stripe has since restricted.
+      const stored = (target.metadata as { stripe?: PartnerStripeReadiness } | null)?.stripe;
+      if (stored?.accountId === account.id && typeof stored.eventCreated === 'number') {
+        if (stored.eventCreated > event.created) return 'account_updated_stale';
+        // `created` is in whole seconds, so two events can tie and their
+        // order is unknowable. Then the restricted one stands: a later
+        // event re-opens the account, a wrong "enabled" sends money.
+        if (
+          stored.eventCreated === event.created &&
+          stored.payoutsEnabled === false &&
+          account.payouts_enabled === true
+        ) {
+          return 'account_updated_stale';
+        }
+      }
+      const readiness: PartnerStripeReadiness = {
+        accountId: account.id,
+        chargesEnabled: account.charges_enabled,
+        payoutsEnabled: account.payouts_enabled,
+        detailsSubmitted: account.details_submitted,
+        eventCreated: event.created,
+        updatedAt: new Date().toISOString(),
+      };
       await trx<PartnerRow>(TABLES.Partner)
         .where({ id: target.id, tenantId })
         .update({
           metadata: trx.raw(
             `jsonb_set(coalesce("metadata", '{}'::jsonb), '{stripe}', ?::jsonb, true)`,
-            [
-              JSON.stringify({
-                chargesEnabled: account.charges_enabled,
-                payoutsEnabled: account.payouts_enabled,
-                detailsSubmitted: account.details_submitted,
-                updatedAt: new Date().toISOString(),
-              }),
-            ],
+            [JSON.stringify(readiness)],
           ),
           updatedAt: new Date(),
         });
@@ -1045,8 +1087,16 @@ async function handleConnectEvent(
       // group-less transfers.
       const payoutId = transfer.transfer_group ?? transfer.metadata?.openpartner_payout_id;
       if (!payoutId) return null;
-      const reversed = event.type === 'transfer.reversed' || (transfer.reversed ?? false);
-      const partialOnly = !reversed && Number(transfer.amount_reversed ?? 0) > 0;
+      // `transfer.reversed` fires for a partial reversal too, so the event
+      // type alone doesn't say the whole transfer came back. The object
+      // does: `reversed`, or everything reversed. A `transfer.reversed` that
+      // carries no amount at all is read as full, the cautious reading.
+      const amountReversed = Number(transfer.amount_reversed ?? 0);
+      const reversed =
+        transfer.reversed === true ||
+        (amountReversed > 0 && amountReversed >= Number(transfer.amount)) ||
+        (event.type === 'transfer.reversed' && amountReversed === 0);
+      const partialOnly = !reversed && amountReversed > 0;
 
       // Serialize this whole decision against the executor's finalization.
       //
@@ -1068,18 +1118,36 @@ async function handleConnectEvent(
         .forUpdate()
         .first()) as PayoutRow | undefined;
 
-      // A PARTIAL reversal on the recorded transfer must never re-assert
-      // `paid` (round 10): `transfer.updated` arrives with `reversed`
-      // still false and a non-zero amount_reversed, and the write below
-      // used to flip even a `failed` payout back to paid on it. Partial
-      // reversals have no ledger representation on this rail yet
-      // (documented gap) — so the rule is: never OVERWRITE status on one.
-      // Say so loudly and leave the row exactly as it is.
-      if (partialOnly && locked?.stripeTransferId === transfer.id) {
+      const onRecorded = locked?.stripeTransferId === transfer.id;
+      // How much of this transfer Stripe says has come back, kept on the
+      // payout so refund clawbacks stop counting money the partner no
+      // longer holds (clawback-netting.ts). It only ever grows: events
+      // arrive out of order, and an older snapshot shows less.
+      const reversalMeta = trx.raw(`"metadata" || ?::jsonb`, [
+        JSON.stringify({ reversal: reversalRecord(locked, transfer, reversed) }),
+      ]);
+
+      // A PARTIAL reversal on the recorded transfer never changes the
+      // payout's status (round 10): `transfer.updated` arrives with
+      // `reversed` still false and a non-zero amount_reversed, and a status
+      // write here used to flip even a `failed` payout back to paid. It is
+      // recorded, and which commissions it was for stays an operator's call.
+      if (partialOnly && onRecorded) {
+        await trx<PayoutRow>(TABLES.Payout)
+          .where({ id: payoutId, stripeTransferId: transfer.id })
+          .update({ metadata: reversalMeta });
         console.error(
-          `[payouts] ALERT: transfer ${transfer.id} on payout ${payoutId} is PARTIALLY reversed (${transfer.amount_reversed}/${transfer.amount}) — status left ${locked.status}; partial reversals need operator disposition on this rail`,
+          `[payouts] ALERT: transfer ${transfer.id} on payout ${payoutId} is PARTIALLY reversed (${transfer.amount_reversed}/${transfer.amount}) — recorded, status left ${locked.status}; partial reversals need operator disposition on this rail`,
         );
-        return 'transfer_partial_reversal_unrecorded';
+        return 'transfer_partial_reversal_recorded';
+      }
+
+      // An update that shows no reversal says nothing new about a payout
+      // that is already settled. In particular it must not turn `failed`
+      // back into `paid`: Stripe doesn't deliver in order, so a snapshot
+      // taken before a reversal can arrive after it.
+      if (!reversed && onRecorded && locked.status !== 'pending') {
+        return 'transfer_updated_no_change';
       }
 
       // Apply ONLY to the transfer this payout actually recorded. A payout
@@ -1094,8 +1162,9 @@ async function handleConnectEvent(
             .update({
               status: reversed ? 'failed' : 'paid',
               completedAt: reversed ? null : new Date(),
+              ...(reversed ? { metadata: reversalMeta } : {}),
             });
-      if (updated === 0 && reversed) {
+      if (updated === 0 && (reversed || partialOnly)) {
         // NOT YET STAMPED is a different case from NOT OURS, and
         // collapsing them lost reversals (round-6 review).
         //
@@ -1111,8 +1180,27 @@ async function handleConnectEvent(
         // stamped at creation and are immutable. Match on those, fenced on
         // the generation, and terminalize the intent so the executor's
         // finalize CAS loses rather than overwriting this with `paid`.
+        //
+        // A PARTIAL reversal in that gap is claimed the same way. The
+        // executor refuses to record `paid` over any reversed amount when
+        // it re-reads a transfer, but a first attempt finalizes from the
+        // create response, which predates the reversal.
+        //
+        // And only for the transfer the intent froze: the group can hold
+        // others (a duplicate, something made by hand), and adopting one of
+        // those would leave the real transfer's money unrecorded.
+        const frozen = (locked?.metadata ?? {}) as { amountMinor?: unknown; destinationAccountId?: unknown };
+        const destination = typeof transfer.destination === 'string' ? transfer.destination : transfer.destination?.id;
+        const isFrozenTransfer =
+          (typeof frozen.amountMinor !== 'number' || frozen.amountMinor === Number(transfer.amount)) &&
+          (typeof frozen.destinationAccountId !== 'string' ||
+            destination === undefined ||
+            frozen.destinationAccountId === destination) &&
+          (!locked?.currency || !transfer.currency || locked.currency.toLowerCase() === transfer.currency.toLowerCase());
         const stampedGeneration = transfer.metadata?.openpartner_key_generation ?? '0';
-        const claimed = await trx<PayoutRow>(TABLES.Payout)
+        const claimed = !isFrozenTransfer
+          ? 0
+          : await trx<PayoutRow>(TABLES.Payout)
           .where({ id: payoutId })
           .whereNull('stripeTransferId')
           .whereRaw(`coalesce("metadata"->>'keyGeneration', '0') = ?`, [stampedGeneration])
@@ -1123,7 +1211,13 @@ async function handleConnectEvent(
             stripeTransferId: transfer.id,
             metadata: trx.raw(
               `"metadata" || ?::jsonb`,
-              [JSON.stringify({ transferState: 'confirmed', lastError: `reversed_before_finalize:${transfer.id}` })],
+              [
+                JSON.stringify({
+                  transferState: 'confirmed',
+                  lastError: `reversed_before_finalize:${transfer.id}`,
+                  reversal: reversalRecord(locked, transfer, reversed),
+                }),
+              ],
             ),
           });
         if (claimed > 0) {

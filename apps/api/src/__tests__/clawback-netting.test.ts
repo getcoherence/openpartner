@@ -45,7 +45,7 @@ const {
   releaseIntentForRetry,
   resolveDuplicateReview,
 } = await import('../payout-transfers.js');
-const { stampClawbacks } = await import('../clawback-netting.js');
+const { heldCents, payoutHeld, stampClawbacks } = await import('../clawback-netting.js');
 const { recordRefund } = await import('../refunds.js');
 const { dispatchEvent } = await import('../webhook-dispatcher.js');
 
@@ -96,6 +96,7 @@ function definiteError(message = 'No such destination'): Error {
 // ---- Seeding --------------------------------------------------------------
 
 const TABLES_TO_CLEAN = [
+  TABLES.PayoutReversal,
   TABLES.CommissionAdjustment,
   TABLES.HostedFundingAllocation,
   TABLES.HostedFundingTransfer,
@@ -282,6 +283,49 @@ async function markPostedLongAgo(payoutId: string) {
     });
 }
 
+// ---- The held share, in integers ------------------------------------------
+
+describe('what a payout leaves with the partner', () => {
+  const payout = (over: Record<string, unknown> = {}) => ({
+    status: 'paid' as const,
+    amount: '1.00',
+    currency: 'USD',
+    stripeTransferId: 'tr_1',
+    metadata: {},
+    ...over,
+  });
+  const reversal = (amountReversedMinor: number, transferAmountMinor: number) => ({
+    reversal: { transferId: 'tr_1', transferAmountMinor, amountReversedMinor },
+  });
+
+  it('an exact fit is not lost to floating point', () => {
+    // 1 − 80/100 is 0.19999999999999996 as a float: a 20-cent clawback
+    // against the 20 cents still held would never fit.
+    expect(heldCents(100, payoutHeld(payout({ metadata: reversal(80, 100) }), 0))).toBe(20);
+    // ¥100 with ¥80 back, held in hundredths: ¥20.00.
+    expect(heldCents(10_000, payoutHeld(payout({ currency: 'JPY', amount: '100', metadata: reversal(80, 100) }), 0))).toBe(2000);
+    // KWD 1.000 with 0.800 back.
+    expect(heldCents(100, payoutHeld(payout({ currency: 'KWD', metadata: reversal(800, 1000) }), 0))).toBe(20);
+  });
+
+  it('rounds down, never up', () => {
+    expect(heldCents(100, payoutHeld(payout({ metadata: reversal(1, 3) }), 0))).toBe(66);
+  });
+
+  it('holds everything with no reversal, nothing once it is all back', () => {
+    expect(heldCents(4000, payoutHeld(payout(), 0))).toBe(4000);
+    expect(heldCents(4000, payoutHeld(payout({ metadata: reversal(100, 100) }), 0))).toBe(0);
+    expect(heldCents(4000, payoutHeld(payout({ metadata: reversal(250, 100) }), 0))).toBe(0);
+    expect(heldCents(4000, payoutHeld(payout({ status: 'failed' }), 0))).toBe(0);
+    expect(heldCents(4000, payoutHeld(payout({ status: 'reversed' }), 0))).toBe(0);
+  });
+
+  it('takes the larger of the recorded amount and the reversal ledger', () => {
+    expect(heldCents(4000, payoutHeld(payout({ amount: '40.00', metadata: { amountMinor: 4000 } }), 3000))).toBe(1000);
+    expect(heldCents(4000, payoutHeld(payout({ amount: '40.00', metadata: reversal(1000, 4000) }), 3000))).toBe(1000);
+  });
+});
+
 // ---- Manual rail ----------------------------------------------------------
 
 describe.skipIf(skipIntegration)('manual rail', () => {
@@ -378,6 +422,139 @@ describe.skipIf(skipIntegration)('manual rail', () => {
     expect(result.payouts[0]!.clawbackAmount).toBeUndefined();
     expect((await payoutRow(result.payouts[0]!.payoutId)).metadata.netting).toBeUndefined();
     for (const id of [stale, reversal, otherReversal]) expect(await appliedTo(id)).toBeNull();
+  });
+
+  /** A paid commission on a real payout row, as a direct-Connect payout leaves it. */
+  async function seedPaidOnPayout(
+    partnerId: string,
+    amount: string,
+    payout: { status?: 'paid' | 'failed'; reversal?: { transferId: string; amountReversedMinor: number }; transferId?: string } = {},
+  ) {
+    const { commissionId } = await seedCommission(partnerId, amount, { status: 'paid' });
+    const payoutId = ulid();
+    const transferId = payout.transferId ?? `tr_${payoutId}`;
+    const amountMinor = Math.round(Number(amount) * 100);
+    await db(TABLES.Payout).insert({
+      id: payoutId,
+      tenantId: TENANT,
+      partnerId,
+      amount,
+      currency: 'USD',
+      status: payout.status ?? 'paid',
+      method: 'stripe_connect',
+      stripeTransferId: transferId,
+      metadata: {
+        transferState: 'confirmed',
+        amountMinor,
+        ...(payout.reversal ? { reversal: { ...payout.reversal, transferAmountMinor: amountMinor } } : {}),
+      },
+    });
+    await db(TABLES.Commission).where({ id: commissionId }).update({ payoutId });
+    return { commissionId, payoutId, transferId };
+  }
+
+  it('does not net a clawback on a commission whose direct transfer was fully reversed', async () => {
+    // Pay 40, record a 10 clawback, then the brand reverses the whole 40.
+    // The direct rail marks that payout failed and leaves the commission
+    // paid for an operator to dispose of. The partner holds none of it, so
+    // taking the 10 off their next payout would take it a second time.
+    const partnerId = await seedPartner(false);
+    const { commissionId } = await seedPaidOnPayout(partnerId, '40.00', { status: 'failed' });
+    const stale = await adjust(commissionId, '-10.00');
+    await seedCommission(partnerId, '30.00');
+
+    const result = await plan();
+
+    expect(result.payouts).toHaveLength(1);
+    expect(result.payouts[0]!.amount).toBe(30);
+    expect(result.payouts[0]!.clawbackAmount).toBeUndefined();
+    expect(await appliedTo(stale)).toBeNull();
+  });
+
+  it('a payout failed by a partial reversal still counts what the partner kept', async () => {
+    // Before amounts were recorded, a partial `transfer.reversed` failed
+    // the whole payout. Once an event records the real figure, the cap
+    // follows it rather than the status: 40 paid, 10 back, 30 held.
+    const partnerId = await seedPartner(false);
+    const seeded = await seedPaidOnPayout(partnerId, '40.00', { status: 'failed' });
+    const blocked = await adjust(seeded.commissionId, '-25.00');
+    await seedCommission(partnerId, '30.00');
+    expect((await plan()).payouts[0]!.clawbackAmount).toBeUndefined();
+    expect(await appliedTo(blocked)).toBeNull();
+
+    await clean();
+    const partner2 = await seedPartner(false);
+    const again = await seedPaidOnPayout(partner2, '40.00', { status: 'failed' });
+    await db(TABLES.Payout).where({ id: again.payoutId }).update({
+      metadata: db.raw(`"metadata" || ?::jsonb`, [
+        JSON.stringify({ reversal: { transferId: again.transferId, transferAmountMinor: 4000, amountReversedMinor: 1000 } }),
+      ]),
+    });
+    const fits = await adjust(again.commissionId, '-25.00');
+    await seedCommission(partner2, '30.00');
+    const result = await plan();
+    expect(result.payouts[0]).toMatchObject({ amount: 5, clawbackAmount: 25 });
+    expect(await appliedTo(fits)).toBe(result.payouts[0]!.payoutId);
+  });
+
+  it('caps a clawback by the share of a partly reversed transfer the partner still holds', async () => {
+    // 40 paid, 30 of it reversed: the partner holds a quarter, 10.00.
+    const partnerId = await seedPartner(false);
+    const seeded = await seedPaidOnPayout(partnerId, '40.00');
+    await db(TABLES.Payout).where({ id: seeded.payoutId }).update({
+      metadata: db.raw(`"metadata" || ?::jsonb`, [
+        JSON.stringify({ reversal: { transferId: seeded.transferId, transferAmountMinor: 4000, amountReversedMinor: 3000 } }),
+      ]),
+    });
+    const tooBig = await adjust(seeded.commissionId, '-15.00');
+    const fits = await adjust(seeded.commissionId, '-10.00');
+    await seedCommission(partnerId, '30.00');
+
+    const result = await plan();
+
+    expect(result.payouts[0]).toMatchObject({ amount: 20, clawbackAmount: 10 });
+    expect(await appliedTo(tooBig)).toBeNull();
+    expect(await appliedTo(fits)).toBe(result.payouts[0]!.payoutId);
+  });
+
+  it('ignores a reversal recorded for a transfer the payout has moved off', async () => {
+    // An earlier attempt was reversed and the payout was then paid by a
+    // later transfer: the partner holds all of it.
+    const partnerId = await seedPartner(false);
+    const seeded = await seedPaidOnPayout(partnerId, '40.00');
+    await db(TABLES.Payout).where({ id: seeded.payoutId }).update({
+      metadata: db.raw(`"metadata" || ?::jsonb`, [
+        JSON.stringify({ reversal: { transferId: 'tr_superseded', transferAmountMinor: 4000, amountReversedMinor: 4000 } }),
+      ]),
+    });
+    const clawback = await adjust(seeded.commissionId, '-10.00');
+    await seedCommission(partnerId, '30.00');
+
+    const result = await plan();
+
+    expect(result.payouts[0]).toMatchObject({ amount: 20, clawbackAmount: 10 });
+    expect(await appliedTo(clawback)).toBe(result.payouts[0]!.payoutId);
+  });
+
+  it('counts the funded rail\'s reversal ledger for a partly reversed payout', async () => {
+    const partnerId = await seedPartner(false);
+    const seeded = await seedPaidOnPayout(partnerId, '40.00');
+    await db(TABLES.Payout).where({ id: seeded.payoutId }).update({ status: 'partially_reversed' });
+    await db(TABLES.PayoutReversal).insert({
+      id: ulid(),
+      tenantId: TENANT,
+      payoutId: seeded.payoutId,
+      stripeReversalId: `trr_${ulid()}`,
+      amountMinor: 3000,
+      createdAt: new Date(),
+    });
+    const tooBig = await adjust(seeded.commissionId, '-15.00');
+    await seedCommission(partnerId, '30.00');
+
+    const result = await plan();
+
+    expect(result.payouts[0]!.amount).toBe(30);
+    expect(await appliedTo(tooBig)).toBeNull();
   });
 
   it('nets a clawback only while it fits in what the partner still holds from its commission', async () => {

@@ -151,4 +151,45 @@ describe.skipIf(skipIntegration)('stripe webhook — secret-family enforcement',
       await db(TABLES.Partner).whereIn('id', [partnerA, partnerB]).del();
     }
   });
+
+  it('account.updated: an older snapshot never undoes a newer one', async () => {
+    // Stripe doesn't deliver in order. "Payouts enabled" from before a
+    // restriction, arriving after it, must not re-open the account.
+    const acct = `acct_${ulid()}`;
+    const partnerId = ulid();
+    await db(TABLES.Partner).insert({ id: partnerId, tenantId: DEFAULT_TENANT_ID, name: 'O', email: `o-${partnerId}@x.com`, stripeConnectAccountId: acct });
+    const now = Math.floor(Date.now() / 1000);
+    const account = (payoutsEnabled: boolean, created: number) => ({
+      ...evt('account.updated', { id: acct, object: 'account', metadata: {}, charges_enabled: true, payouts_enabled: payoutsEnabled, details_submitted: true }),
+      created,
+    });
+    const readiness = async () => (await db(TABLES.Partner).where({ id: partnerId }).first()).metadata.stripe;
+    try {
+      const restricted = await post(account(false, now), CONNECT_SECRET);
+      expect(restricted.body.connect).toBe('account_updated');
+      expect(await readiness()).toMatchObject({ accountId: acct, payoutsEnabled: false, eventCreated: now });
+
+      const stale = await post(account(true, now - 60), CONNECT_SECRET);
+      expect(stale.status).toBe(200);
+      expect(stale.body.connect).toBe('account_updated_stale');
+      expect((await readiness()).payoutsEnabled).toBe(false);
+
+      // `created` is whole seconds: a tie can't be ordered, so the
+      // restricted snapshot stands until a later event says otherwise.
+      const tie = await post(account(true, now), CONNECT_SECRET);
+      expect(tie.body.connect).toBe('account_updated_stale');
+      expect((await readiness()).payoutsEnabled).toBe(false);
+
+      const newer = await post(account(true, now + 60), CONNECT_SECRET);
+      expect(newer.body.connect).toBe('account_updated');
+      expect(await readiness()).toMatchObject({ payoutsEnabled: true, eventCreated: now + 60 });
+
+      // And a tie the other way closes it: restricting is never refused.
+      const closing = await post(account(false, now + 60), CONNECT_SECRET);
+      expect(closing.body.connect).toBe('account_updated');
+      expect((await readiness()).payoutsEnabled).toBe(false);
+    } finally {
+      await db(TABLES.Partner).where({ id: partnerId }).del();
+    }
+  });
 });
