@@ -215,7 +215,11 @@ export async function stripeForPayout(
 /** Stripe said the credential itself is the problem: revoked, or missing a
  *  permission. Says nothing about whether an earlier request went through. */
 export function isCredentialError(err: unknown): boolean {
-  const e = err as { statusCode?: number; type?: string };
+  const e = err as { statusCode?: number; type?: string; code?: string };
+  // 403 `account_invalid` is about ONE connected account (the partner
+  // deleted it or revoked access), not the key. Reading it as a dead key
+  // would hold every payout the brand has over one partner's account.
+  if (isAccountGone(err)) return false;
   return (
     e?.statusCode === 401 ||
     e?.statusCode === 403 ||
@@ -224,12 +228,19 @@ export function isCredentialError(err: unknown): boolean {
   );
 }
 
+/** Stripe says this connected account is not reachable from the paying
+ *  account: deleted, or the partner revoked access. */
+export function isAccountGone(err: unknown): boolean {
+  return (err as { code?: string })?.code === 'account_invalid';
+}
+
 /** A Stripe error as something safe to store and show: no key material, no
  *  raw object. */
 export function sanitizeStripeError(err: unknown): string {
   const e = err as { message?: unknown; code?: unknown; type?: unknown };
   const raw = typeof e?.message === 'string' ? e.message : String(e?.type ?? 'Stripe error');
-  const cleaned = raw.replace(/\b(sk|rk|pk|whsec)_(live|test)?_?[A-Za-z0-9]{4,}\b/g, '$1_…').replace(/\s+/g, ' ').trim();
+  // Stripe echoes the key back masked (rk_test_****abcd); drop that too.
+  const cleaned = raw.replace(/(sk|rk|pk|whsec)_(live|test)?_?[A-Za-z0-9*]{4,}/g, '$1_…').replace(/\s+/g, ' ').trim();
   const code = typeof e?.code === 'string' ? ` (${e.code})` : '';
   return `${cleaned}${code}`.slice(0, 300);
 }

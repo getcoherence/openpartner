@@ -8,6 +8,7 @@ import { useBrand } from '../../lib/useBrand.js';
 import { ConfirmAction } from '../../lib/ConfirmAction.js';
 import { NetworkSettingsSection } from './NetworkSettingsSection.js';
 import { PaypalPayoutsCard } from './PaypalPayoutsCard.js';
+import { BrandStripeCard, useBrandStripe } from './BrandStripeCard.js';
 import { StripeConnectSettingsSection, useStripeConnectSettings } from './StripeConnectSettingsSection.js';
 import { ReferralStagesSection } from './ReferralStagesSection.js';
 import { SettingsSections, type SettingsSection } from './SettingsSections.js';
@@ -95,6 +96,7 @@ export function AdminSettings() {
   const viewOnly = useViewOnly();
   // Its only choice is Custom accounts, which hosted instances don't offer.
   const customConnectAccounts = !!useStripeConnectSettings().data?.customAccountsAvailable;
+  const brandStripe = !!useBrandStripe().data?.offered;
   const sections: SettingsSection[] = [
     { id: 'brand', group: 'Brand', label: 'Brand info', content: <ProgramSection /> },
     { id: 'resources', group: 'Brand', label: 'Brand resources', content: <BrandResourcesSection /> },
@@ -109,6 +111,7 @@ export function AdminSettings() {
       ? [{ id: 'stripe-connect', group: 'Payouts', label: 'Stripe Connect', content: <StripeConnectSettingsSection /> }]
       : []),
     { id: 'statements', group: 'Payouts', label: 'Payout statements', content: <PayoutStatementsSection /> },
+    ...(brandStripe ? [{ id: 'stripe-payouts', group: 'Payouts', label: 'Pay with Stripe', content: <BrandStripeCard /> }] : []),
     { id: 'paypal', group: 'Payouts', label: 'Pay with PayPal', content: <PaypalPayoutsCard /> },
     { id: 'email', group: 'Workspace', label: 'Email delivery', content: <MailSection /> },
     ...(viewOnly ? [] : [{ id: 'danger', group: 'Workspace', label: 'Danger zone', content: <DangerZone /> }]),

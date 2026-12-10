@@ -30,6 +30,7 @@ import {
   brandStripeCountries,
   brandStripeOffered,
   brandStripeReaches,
+  isAccountGone,
   noteStripeFailure,
   onboardingBrandStripe,
 } from '../brand-stripe.js';
@@ -118,6 +119,16 @@ connectRouter.post(
     let isCustom = !brand && settings.accountMode === 'custom_payouts';
     const previousAccountId = partner.stripeConnectAccountId;
     let accountId = accountIsCurrent(partner, brand) ? previousAccountId : null;
+    if (brand && accountId) {
+      // The partner may have deleted the account or revoked access since.
+      // Stripe says so positively; then they start again with a new one.
+      try {
+        await stripe.accounts.retrieve(accountId);
+      } catch (err) {
+        if (!isAccountGone(err)) throw err;
+        accountId = null;
+      }
+    }
     if (!accountId) {
       let custom: Partial<Stripe.AccountCreateParams> = {};
       if (brand) {
@@ -215,7 +226,7 @@ connectRouter.post(
         .first('stripeConnectAccountId');
       // A concurrent start linked first. Its account is the partner's.
       if (linked?.stripeConnectAccountId) accountId = linked.stripeConnectAccountId;
-    } else {
+    } else if (!brand) {
       // The saved account's type controls its onboarding even if the admin
       // has since selected a different type for new partners.
       const account = await stripe.accounts.retrieve(accountId);
@@ -313,6 +324,10 @@ connectRouter.get(
     try {
       account = await stripe.accounts.retrieve(partner.stripeConnectAccountId!);
     } catch (err) {
+      if (brand && isAccountGone(err)) {
+        // Deleted, or access revoked: the partner connects again.
+        return res.json({ connected: false, accountMode: 'standard', countryRequired: true, countries: brandStripeCountries(brand.country) });
+      }
       await noteStripeFailure(stripe, err);
       if (brand && brandUnavailable(res, err)) return;
       throw err;

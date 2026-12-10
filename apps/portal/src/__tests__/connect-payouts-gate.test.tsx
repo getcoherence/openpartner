@@ -131,6 +131,20 @@ describe('/connect page', () => {
     expect(connectStatusCalls()).toHaveLength(1);
   });
 
+  it('asks for a country the brand’s own Stripe can pay, and sends it', async () => {
+    routes['/api/partners/p1/connect/status'] = { connected: false, accountMode: 'standard', countryRequired: true, countries: ['US', 'GB'] };
+    routes['/api/partners/p1/connect/start'] = { url: 'about:blank#stripe' };
+    const page = renderWith(<ConnectPage principal={PARTNER} />, true);
+    const select = (await waitFor(() => page.getByLabelText("Country you're based in"))) as HTMLSelectElement;
+    expect([...select.options].map((o) => o.value)).toEqual(['', 'GB', 'US']);
+    const button = page.getByRole('button', { name: 'Connect Stripe' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.change(select, { target: { value: 'GB' } });
+    fireEvent.click(button);
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0]).toMatchObject({ path: '/api/partners/p1/connect/start', body: { country: 'GB' } });
+  });
+
   it('keeps the Standard onboarding copy and asks for no country', async () => {
     const page = renderWith(<ConnectPage principal={PARTNER} />, true);
     await page.findByRole('button', { name: 'Connect Stripe' });

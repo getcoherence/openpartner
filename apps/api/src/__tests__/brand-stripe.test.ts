@@ -601,6 +601,12 @@ describe.skipIf(skipIntegration)('pay with Stripe: settings routes', () => {
   });
 });
 
+function accountGone(): Error {
+  return Object.assign(new Error("The provided key 'rk_test_****aaaa' does not have access to account 'acct_x' (or that account does not exist)."), {
+    statusCode: 403, type: 'StripePermissionError', code: 'account_invalid',
+  });
+}
+
 describe.skipIf(skipIntegration)('pay with Stripe: partner onboarding', () => {
   const links = { returnUrl: 'http://localhost:5673/connect?done=1', refreshUrl: 'http://localhost:5673/connect' };
 
@@ -645,6 +651,25 @@ describe.skipIf(skipIntegration)('pay with Stripe: partner onboarding', () => {
     const partner = await db(TABLES.Partner).where({ id: legacy.id }).first();
     expect(partner.stripeConnectAccountId).not.toBe(legacy.accountId);
     expect(partner.metadata.stripe).toMatchObject({ sourceAccountId: 'acct_brand_a', payoutsEnabled: false, retiredAccountIds: [legacy.accountId] });
+  });
+
+  it('a partner’s deleted Stripe account is theirs to redo, and never marks the brand’s key refused', async () => {
+    // Found against the real sandbox: Stripe answers 403 for an account that
+    // is gone. That is about the account, not the key.
+    await connectAndConfirm(TENANT, KEY_A);
+    const partner = await seedPartner(TENANT, 'acct_brand_a');
+    const f = fakeFor(KEY_A);
+    f.fail = accountGone();
+    f.failOnly = 'accounts.retrieve';
+
+    const status = await request(app).get(`/partners/${partner.id}/connect/status`).set(admin).expect(200);
+    expect(status.body).toMatchObject({ connected: false, countryRequired: true });
+    await request(app).post(`/partners/${partner.id}/connect/start`).set(admin).send({ ...links, country: 'US' }).expect(200);
+    const row = await db(TABLES.Partner).where({ id: partner.id }).first();
+    expect(row.stripeConnectAccountId).not.toBe(partner.accountId);
+    expect(row.metadata.stripe).toMatchObject({ payoutsEnabled: false, retiredAccountIds: [partner.accountId] });
+    expect((await getBrandStripeConnection(db, TENANT))!.status).toBe('active');
+    expect(sanitizeStripeError(accountGone())).not.toContain('aaaa');
   });
 
   it('tells the partner payouts are unavailable while the brand’s key is refused', async () => {

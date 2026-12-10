@@ -252,6 +252,14 @@ async function seedEverything(tenantId: string): Promise<void> {
     permissionsVersion: 1,
     refreshTokenEnc: 'enc',
   });
+  await db(TABLES.BrandStripeConnection).insert({
+    id: u(),
+    tenantId,
+    keyEnc: 'enc',
+    keyPreview: '…test',
+    stripeAccountId: `acct_${short()}`,
+    livemode: false,
+  });
   const paypalConnectionId = u();
   await db(TABLES.PaypalConnection).insert({
     id: paypalConnectionId,
