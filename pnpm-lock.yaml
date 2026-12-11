@@ -140,8 +140,8 @@ importers:
         specifier: ^2.4.0
         version: 2.4.0
       '@seriousme/openapi-schema-validator':
-        specifier: 2.11.0
-        version: 2.11.0
+        specifier: 2.12.0
+        version: 2.12.0
       '@types/cors':
         specifier: ^2.8.17
         version: 2.8.19
@@ -1123,8 +1123,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@seriousme/openapi-schema-validator@2.11.0':
-    resolution: {integrity: sha512-DL8TjmjkUS76OaK/TinoRtf6PrirsWfMZiv62ifP9eq3UOpoLqSGZKpCErxMzz0i1pjECSPYY+qZ1SRYEgiEvg==}
+  '@seriousme/openapi-schema-validator@2.12.0':
+    resolution: {integrity: sha512-arefJr6XDthcWqYP4ZBXBIGv62mdgRaCCp6ND1ApWn6Lqbb3Yva6zFovccE+n7mDMjussDZB2jpZNoJlu9Eu7A==}
     hasBin: true
 
   '@smithy/core@3.36.2':
@@ -3760,7 +3760,7 @@ snapshots:
   '@rollup/rollup-win32-x64-msvc@4.64.10':
     optional: true
 
-  '@seriousme/openapi-schema-validator@2.11.0':
+  '@seriousme/openapi-schema-validator@2.12.0':
     dependencies:
       ajv: 8.20.0
       ajv-draft-04: 1.0.0(ajv@8.20.0)
