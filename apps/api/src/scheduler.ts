@@ -659,6 +659,7 @@ export const TENANT_PURGE_ORDER = [
   TABLES.PaypalSubscription,
   TABLES.PaypalConnection,
   TABLES.BrandStripeConnection,
+  TABLES.BrandStripeSandbox,
   TABLES.PortalCustomDomain,
   // Before Payout (PayoutReversal.payoutId).
   TABLES.PayoutReversal,

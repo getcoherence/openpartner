@@ -1205,6 +1205,42 @@ export const BrandStripeStatus = z
   })
   .openapi('BrandStripeStatus');
 
+export const BrandStripeSandbox = z
+  .object({
+    connected: z.boolean().openapi({ description: 'A test key is saved.' }),
+    keyPreview: z.string().nullable().openapi({ description: 'The key’s last 4 characters. The key is never returned.' }),
+    stripeAccountId: z.string().nullable(),
+    country: z.string().nullable(),
+    defaultCurrency: z.string().nullable(),
+    webhooks: z.boolean().openapi({ description: 'OpenPartner registered its two webhook endpoints on your test account.' }),
+    webhookError: z.string().nullable(),
+    testAccount: z
+      .object({ id: z.string(), ready: z.boolean().openapi({ description: 'Stripe says the test account can be paid.' }) })
+      .nullable()
+      .openapi({ description: 'The test connected account, once you have started one.' }),
+    testTransfer: z
+      .object({
+        id: z.string().nullable().openapi({ description: 'The transfer in your test data (`tr_…`). Null when Stripe refused it.' }),
+        amount: z.number(),
+        currency: z.string().nullable(),
+        at: tsNullable,
+        error: z.string().nullable().openapi({ description: 'What Stripe said when it refused the transfer.' }),
+      })
+      .nullable()
+      .openapi({ description: 'The last test transfer.' }),
+    transferEventAt: tsNullable.openapi({ description: 'When Stripe delivered an event for the last test transfer to OpenPartner. Null: not yet.' }),
+    connectedAt: tsNullable,
+  })
+  .openapi('BrandStripeSandbox');
+
+export const BrandStripeSandboxStatus = z
+  .object({
+    offered: z.boolean().openapi({ description: 'Pay with Stripe is available to this account.' }),
+    sandbox: BrandStripeSandbox,
+    permissions: z.array(z.object({ name: z.string(), level: z.string() })).openapi({ description: 'The permissions the test key needs, the same as a live key.' }),
+  })
+  .openapi('BrandStripeSandboxStatus');
+
 // ---------- Pay with PayPal ----------
 
 export const PaypalEnvironment = z.enum(['live', 'sandbox']);

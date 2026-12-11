@@ -34,6 +34,7 @@ import * as settings from '../routes/settings.js';
 import * as payouts from '../routes/payouts.js';
 import * as paypal from '../routes/paypal.js';
 import * as brandStripe from '../routes/brand-stripe.js';
+import * as brandStripeSandbox from '../routes/brand-stripe-sandbox.js';
 import * as referrals from '../routes/referrals.js';
 import * as journey from '../routes/journey.js';
 import { EXPORTABLE_TABLES } from '../export.js';
@@ -1436,6 +1437,80 @@ Saving again replaces the key. A key for a different Stripe account is refused w
     access: { kind: 'admin' },
     responses: brandStripeResponse,
     errors: { 404: ['not_connected'], 409: ['busy', 'open_payouts'] },
+  });
+
+  // ---------------------------------------------- Pay with Stripe: sandbox
+  const sandboxResponse = { 200: { description: 'The sandbox as it now stands.', schema: S.BrandStripeSandboxStatus } };
+  const sandboxIntro =
+    'The sandbox uses a test-mode key and test money. It never creates a payout, and nothing sent in it counts towards a fee or your monthly cap.';
+
+  r.operation({
+    method: 'get',
+    path: '/config/brand-stripe/sandbox',
+    tag: 'Payouts',
+    operationId: 'getBrandStripeSandbox',
+    summary: 'Your Stripe sandbox for payouts',
+    description: `The test key connected for trying Pay with Stripe, and how far the test has got: webhook endpoints, the test partner account, the test transfer and whether Stripe delivered its event. ${sandboxIntro}`,
+    access: { kind: 'admin' },
+    responses: sandboxResponse,
+  });
+
+  r.operation({
+    method: 'put',
+    path: '/config/brand-stripe/sandbox',
+    tag: 'Payouts',
+    operationId: 'connectBrandStripeSandbox',
+    summary: 'Connect a Stripe test key',
+    description: `Saves a Stripe **test-mode restricted** key (\`rk_test_…\`), after Stripe has accepted it with the same permissions a live key needs. A live key is refused here (\`422 live_key_refused\`). The key is sealed at rest and never returned. ${sandboxIntro} ${brandStripeIntro}`,
+    access: { kind: 'admin' },
+    body: brandStripeSandbox.connectBrandStripeSandboxSchema,
+    responses: sandboxResponse,
+    errors: {
+      404: ['not_offered'],
+      422: ['full_key_refused', 'live_key_refused', 'not_a_restricted_key', 'invalid_key', 'missing_permission'],
+      502: ['stripe_unreachable'],
+    },
+  });
+
+  r.operation({
+    method: 'post',
+    path: '/config/brand-stripe/sandbox/test-account',
+    tag: 'Payouts',
+    operationId: 'startBrandStripeSandboxAccount',
+    summary: 'Set up the test partner account',
+    description:
+      'Creates one test connected account under your Stripe test account, the same kind a partner gets, and returns Stripe’s onboarding link for it. Stripe accepts its test values there. Calling again returns a fresh link for the same account.',
+    access: { kind: 'admin' },
+    body: brandStripeSandbox.brandStripeSandboxAccountSchema,
+    responses: {
+      200: { description: 'Stripe’s onboarding link.', schema: z.object({ url: z.string(), expiresAt: z.number().int() }) },
+    },
+    errors: { 404: ['not_connected'], 422: ['invalid_key', 'stripe_refused'], 502: ['stripe_unreachable'] },
+  });
+
+  r.operation({
+    method: 'post',
+    path: '/config/brand-stripe/sandbox/test-transfer',
+    tag: 'Payouts',
+    operationId: 'sendBrandStripeSandboxTransfer',
+    summary: 'Send a test transfer',
+    description:
+      'Sends one test transfer of 1 unit of your account’s default currency from your Stripe test balance to the test partner account. The amount and the destination are fixed. If Stripe refuses it (no test funds, or the test account is not ready), the answer is still `200` and `testTransfer.error` says why. `transferEventAt` is set once Stripe delivers the transfer’s event.',
+    access: { kind: 'admin' },
+    responses: sandboxResponse,
+    errors: { 404: ['not_connected'], 409: ['no_test_account'], 422: ['invalid_key'], 502: ['stripe_unreachable'] },
+  });
+
+  r.operation({
+    method: 'delete',
+    path: '/config/brand-stripe/sandbox',
+    tag: 'Payouts',
+    operationId: 'disconnectBrandStripeSandbox',
+    summary: 'Disconnect the Stripe test key',
+    description: 'Deletes the test key, removes OpenPartner’s webhook endpoints from your test account and deletes the test partner account where Stripe allows it.',
+    access: { kind: 'admin' },
+    responses: sandboxResponse,
+    errors: { 404: ['not_connected'] },
   });
 
   // ------------------------------------------------------- Pay with PayPal

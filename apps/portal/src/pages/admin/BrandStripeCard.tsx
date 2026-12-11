@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CheckCircle2, CreditCard, Unplug } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Circle, CreditCard, FlaskConical, Unplug } from 'lucide-react';
 import { api, ApiError } from '../../api.js';
 import { alpha, theme } from '../../theme.js';
 import { Button, Card, ErrorBanner, Input, formatDate } from '../../ui.js';
@@ -185,6 +185,7 @@ export function BrandStripeCard() {
           </Note>
         </div>
       )}
+      <Sandbox />
     </Card>
   );
 }
@@ -256,6 +257,273 @@ function Cap({ conn, onSaved }: { conn: BrandStripeStatus['connection']; onSaved
   );
 }
 
+/** GET /config/brand-stripe/sandbox */
+export interface BrandStripeSandboxStatus {
+  offered: boolean;
+  sandbox: {
+    connected: boolean;
+    keyPreview: string | null;
+    stripeAccountId: string | null;
+    country: string | null;
+    defaultCurrency: string | null;
+    webhooks: boolean;
+    webhookError: string | null;
+    testAccount: { id: string; ready: boolean } | null;
+    testTransfer: { id: string | null; amount: number; currency: string | null; at: string | null; error: string | null } | null;
+    transferEventAt: string | null;
+    connectedAt: string | null;
+  };
+  permissions: Array<{ name: string; level: string }>;
+}
+
+const SANDBOX_KEY = ['brand-stripe', 'sandbox'];
+
+/**
+ * Try the connection with a Stripe test key and test money. Nothing here
+ * is a payout: the API sends one fixed test transfer to one test account.
+ */
+function Sandbox() {
+  const qc = useQueryClient();
+  const { data, error } = useQuery({
+    queryKey: SANDBOX_KEY,
+    queryFn: () => api<BrandStripeSandboxStatus>('/config/brand-stripe/sandbox'),
+    // Stripe finishes these on its own time: the test account's onboarding
+    // and the transfer's event.
+    refetchInterval: (q) => {
+      const s = q.state.data?.sandbox;
+      const waiting = !!s && ((!!s.testAccount && !s.testAccount.ready) || (!!s.testTransfer?.id && !s.transferEventAt && s.webhooks));
+      return waiting ? 5000 : false;
+    },
+  });
+  const set = (next: BrandStripeSandboxStatus) => qc.setQueryData(SANDBOX_KEY, next);
+  const refresh = () => qc.invalidateQueries({ queryKey: SANDBOX_KEY });
+  const [adding, setAdding] = useState(false);
+
+  const account = useMutation({
+    mutationFn: () =>
+      api<{ url: string }>('/config/brand-stripe/sandbox/test-account', {
+        method: 'POST',
+        body: { returnUrl: window.location.href, refreshUrl: window.location.href },
+      }),
+    onSuccess: ({ url }) => window.location.assign(url),
+  });
+  const transfer = useMutation({
+    mutationFn: () => api<BrandStripeSandboxStatus>('/config/brand-stripe/sandbox/test-transfer', { method: 'POST' }),
+    onSuccess: set,
+  });
+  const disconnect = useMutation({
+    mutationFn: () => api<BrandStripeSandboxStatus>('/config/brand-stripe/sandbox', { method: 'DELETE' }),
+    onSuccess: set,
+    onError: refresh,
+  });
+
+  const s = data?.sandbox;
+  if (!s) return error ? <ErrorBanner error={error} /> : null;
+  const sent = s.testTransfer?.id ?? null;
+  const amount =
+    s.defaultCurrency != null ? new Intl.NumberFormat(undefined, { style: 'currency', currency: s.defaultCurrency }).format(1) : '1.00';
+
+  return (
+    <div style={{ marginTop: 14 }}>
+      <Box>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <FlaskConical size={15} style={{ color: theme.textMuted }} />
+          <div style={{ flex: 1, minWidth: 200, fontSize: 13 }}>
+            <span style={{ fontWeight: 600 }}>Sandbox</span>
+            <span style={{ color: theme.textMuted }}>
+              {s.connected ? (
+                <>
+                  {' '}
+                  · {s.stripeAccountId} · key <code>{s.keyPreview}</code>
+                </>
+              ) : (
+                ' · not connected'
+              )}
+            </span>
+          </div>
+          {s.connected ? (
+            <ConfirmAction prompt="Disconnect the sandbox?" confirmLabel="Yes, disconnect" onConfirm={() => disconnect.mutate()}>
+              {(ask) => (
+                <Button size="sm" variant="ghost" icon={<Unplug size={13} />} onClick={ask} disabled={disconnect.isPending}>
+                  Disconnect
+                </Button>
+              )}
+            </ConfirmAction>
+          ) : (
+            !adding && (
+              <Button size="sm" variant="secondary" onClick={() => setAdding(true)}>
+                Connect test key
+              </Button>
+            )
+          )}
+        </div>
+        <ErrorBanner error={account.error ?? transfer.error ?? disconnect.error} />
+
+        {!s.connected && adding && (
+          <div style={{ marginTop: 10 }}>
+            <Note>A test-mode restricted key with the same permissions. Test money only: nothing here is a payout.</Note>
+            <div style={{ marginTop: 8 }}>
+              <SandboxKeyForm
+                onSaved={(next) => {
+                  setAdding(false);
+                  set(next);
+                  // The endpoints are registered just after the key is saved.
+                  setTimeout(refresh, 1500);
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {s.connected && (
+          <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <Step state="done" label="Test key accepted" />
+            <Step
+              state={s.webhooks ? 'done' : s.webhookError ? 'warn' : 'todo'}
+              label={s.webhooks ? 'Webhook endpoints registered' : s.webhookError ? 'Webhook endpoints not registered' : 'Registering webhook endpoints…'}
+              title={s.webhookError ?? undefined}
+            />
+            <Step
+              state={s.testAccount?.ready ? 'done' : 'todo'}
+              label={s.testAccount?.ready ? 'Test partner account ready' : s.testAccount ? 'Test partner account: finish in Stripe' : 'Test partner account'}
+            >
+              {!s.testAccount?.ready && (
+                <Button size="sm" variant="secondary" onClick={() => account.mutate()} disabled={account.isPending}>
+                  {s.testAccount ? 'Continue in Stripe' : 'Set up in Stripe'}
+                </Button>
+              )}
+            </Step>
+            <Step
+              state={sent ? 'done' : s.testTransfer?.error ? 'warn' : 'todo'}
+              label={sent ? `Test transfer sent (${sent})` : s.testTransfer?.error ? 'Stripe refused the test transfer' : 'Test transfer'}
+            >
+              {s.testAccount && (
+                <Button size="sm" variant="secondary" onClick={() => transfer.mutate()} disabled={transfer.isPending}>
+                  {transfer.isPending ? 'Sending…' : sent ? 'Send again' : `Send ${amount} test`}
+                </Button>
+              )}
+            </Step>
+            {s.testTransfer?.error && (
+              <Note tone="warn">
+                {s.testTransfer.error}
+                {/balance_insufficient|insufficient/i.test(s.testTransfer.error) ? ' Add test funds to your Stripe sandbox balance, then send again.' : ''}
+              </Note>
+            )}
+            <Step
+              state={s.transferEventAt ? 'done' : !s.webhooks && s.webhookError ? 'warn' : 'todo'}
+              label={
+                s.transferEventAt
+                  ? 'Stripe’s event received'
+                  : !s.webhooks && s.webhookError
+                    ? 'Stripe’s events can’t be delivered here'
+                    : sent
+                      ? 'Waiting for Stripe’s event…'
+                      : 'Stripe’s event received'
+              }
+              title={!s.webhooks ? (s.webhookError ?? undefined) : undefined}
+            />
+            <div>
+              <SandboxKeyForm collapsed onSaved={set} />
+            </div>
+          </div>
+        )}
+      </Box>
+    </div>
+  );
+}
+
+function Step({
+  state,
+  label,
+  title,
+  children,
+}: {
+  state: 'done' | 'todo' | 'warn';
+  label: string;
+  title?: string;
+  children?: React.ReactNode;
+}) {
+  const icon =
+    state === 'done' ? (
+      <CheckCircle2 size={14} style={{ color: theme.success }} />
+    ) : state === 'warn' ? (
+      <AlertTriangle size={14} style={{ color: theme.warn }} />
+    ) : (
+      <Circle size={14} style={{ color: theme.textDim }} />
+    );
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }} title={title}>
+      {icon}
+      <span style={{ flex: 1, minWidth: 180, color: state === 'todo' ? theme.textMuted : theme.text }}>{label}</span>
+      {children}
+    </div>
+  );
+}
+
+const SANDBOX_REFUSALS: Record<string, string> = {
+  full_key_refused: 'That is a full secret key. Create a restricted key with only the permissions listed.',
+  live_key_refused: 'That is a live key. The sandbox takes a test-mode key, which starts with rk_test_.',
+  not_a_restricted_key: 'Enter a Stripe test-mode restricted key. It starts with rk_test_.',
+  invalid_key: 'Stripe did not accept this key. Check it was copied in full and has not been deleted.',
+  stripe_unreachable: 'Stripe could not be reached. Try again in a moment.',
+};
+
+function SandboxKeyForm({ collapsed, onSaved }: { collapsed?: boolean; onSaved: (s: BrandStripeSandboxStatus) => void }) {
+  const [open, setOpen] = useState(!collapsed);
+  const [key, setKey] = useState('');
+  const save = useMutation({
+    mutationFn: () => api<BrandStripeSandboxStatus>('/config/brand-stripe/sandbox', { method: 'PUT', body: { key: key.trim() } }),
+    onSuccess: (next) => {
+      setKey('');
+      if (collapsed) setOpen(false);
+      onSaved(next);
+    },
+  });
+  const failure = save.error as Error | null;
+  const refusal = failure instanceof ApiError ? (failure.detail as { error?: string; permission?: string } | null) : null;
+  const code = refusal?.error;
+  const message =
+    code === 'missing_permission'
+      ? `This key is missing a permission: ${refusal?.permission ?? 'check the list above'}.`
+      : code && SANDBOX_REFUSALS[code]
+        ? SANDBOX_REFUSALS[code]
+        : failure
+          ? failure.message
+          : null;
+  if (!open) {
+    return (
+      <Button size="sm" variant="ghost" onClick={() => setOpen(true)}>
+        Replace test key
+      </Button>
+    );
+  }
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        save.mutate();
+      }}
+      style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap', maxWidth: 620 }}
+    >
+      <label style={{ flex: 1, minWidth: 260, fontSize: 12.5, color: theme.textMuted }}>
+        Test-mode restricted key
+        <Input
+          type="password"
+          value={key}
+          onChange={(e) => setKey(e.target.value)}
+          placeholder="rk_test_…"
+          autoComplete="new-password"
+          spellCheck={false}
+        />
+      </label>
+      <Button type="submit" size="sm" disabled={save.isPending || !key.trim()}>
+        {save.isPending ? 'Checking…' : 'Connect'}
+      </Button>
+      {message && <div style={{ flexBasis: '100%', fontSize: 12.5, color: theme.danger }}>{message}</div>}
+    </form>
+  );
+}
+
 function PermissionList({ permissions }: { permissions: BrandStripeStatus['permissions'] }) {
   return (
     <ul style={{ margin: '6px 0 2px', paddingLeft: 16 }}>
@@ -271,7 +539,7 @@ function PermissionList({ permissions }: { permissions: BrandStripeStatus['permi
 const REFUSALS: Record<string, string> = {
   full_key_refused: 'That is a full secret key. Create a restricted key with only the permissions listed.',
   not_a_restricted_key: 'Enter a Stripe restricted key. It starts with rk_live_.',
-  test_key_refused: 'That is a test-mode key. Create the key in live mode.',
+  test_key_refused: 'That is a test-mode key. Create the key in live mode, or use the Sandbox below for a test key.',
   invalid_key: 'Stripe did not accept this key. Check it was copied in full and has not been deleted.',
   platform_account_refused: 'That key belongs to OpenPartner’s own Stripe account.',
   account_in_use: 'That Stripe account is already connected to another brand.',
