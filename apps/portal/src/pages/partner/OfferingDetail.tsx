@@ -6,6 +6,7 @@ import { TenantLink } from '../../tenant-link.js';
 import { Button, Card, ErrorBanner, Input, Label, Page, Textarea } from '../../ui.js';
 import { countryErrorMessage } from '../../lib/CountryField.js';
 import { theme } from '../../theme.js';
+import { ProgramDescription } from '../../lib/ProgramDescription.js';
 import { NetworkPortalLink } from '../../lib/network-portal.js';
 import {
   ProfileIncompleteNotice,
@@ -110,7 +111,7 @@ export function OfferingDetailPage({ principal }: { principal: Principal }) {
                 {offering.terms.commissionDescription}
               </p>
             )}
-            {offering.description && <p style={{ marginTop: 8 }}>{offering.description}</p>}
+            {offering.description && <ProgramDescription text={offering.description} style={{ marginTop: 8 }} />}
             <p style={{ marginTop: 12 }}>
               <a href={offering.productUrl} target="_blank" rel="noopener noreferrer">
                 View product →
