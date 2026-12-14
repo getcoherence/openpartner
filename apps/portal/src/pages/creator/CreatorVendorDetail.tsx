@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router';
 import { Button, Card, EmptyState, ErrorBanner, Input, Page } from '../../ui.js';
 import { theme } from '../../theme.js';
+import { plainDescription } from '../../lib/description.js';
 import { formatCustomerReward } from '../../lib/commission-summary.js';
 import { creatorApi, creatorPath } from './creator-api.js';
 import { commissionLineOf } from './brand-summary.js';
@@ -117,9 +118,9 @@ export function CreatorVendorDetailPage() {
                           WebkitBoxOrient: 'vertical',
                           overflow: 'hidden',
                         }}
-                        title={o.description}
+                        title={plainDescription(o.description)}
                       >
-                        {o.description}
+                        {plainDescription(o.description)}
                       </p>
                     )}
                     <div style={{ flex: 1 }} />

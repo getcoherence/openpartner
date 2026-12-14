@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button, Card, ErrorBanner, Input, Label, Page, Textarea } from '../../ui.js';
 import { alpha, theme } from '../../theme.js';
+import { ProgramDescription } from '../../lib/ProgramDescription.js';
+import { leadParagraph } from '../../lib/description.js';
 import { countryErrorMessage } from '../../lib/CountryField.js';
 import { creatorApi, ApiError, creatorPath, inPromoteArea } from './creator-api.js';
 import { categoryLabel } from '@openpartner/db';
@@ -114,11 +116,6 @@ function formatCustomerReward(r: CustomerReward): string {
 
 function hostnameOf(url: string): string {
   try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return url; }
-}
-
-function firstParagraph(s: string): string {
-  const blocks = s.split(/\n\s*\n/);
-  return blocks[0]?.trim() ?? s.trim();
 }
 
 interface PartnershipForOffering {
@@ -271,6 +268,7 @@ function OfferingDetailBody({
   awaitingReview,
 }: ApplyOrStatusProps) {
   const cats = offering.terms.categories ?? [];
+  const lead = offering.description ? leadParagraph(offering.description) : null;
   return (
     <>
       <ListingBanner
@@ -294,7 +292,7 @@ function OfferingDetailBody({
           >
             {offering.vendorName}
           </Link>
-          {offering.description && (
+          {lead && (
             <p
               style={{
                 fontSize: 14,
@@ -308,7 +306,7 @@ function OfferingDetailBody({
                 overflow: 'hidden',
               }}
             >
-              {firstParagraph(offering.description)}
+              {lead}
             </p>
           )}
         </div>
@@ -510,9 +508,7 @@ function OfferingDetailBody({
               <h2 style={{ fontSize: 18, margin: '0 0 12px', color: theme.text }}>
                 About {offering.vendorName}
               </h2>
-              <div style={{ fontSize: 14, color: theme.textMuted, lineHeight: 1.65, whiteSpace: 'pre-wrap' }}>
-                {offering.description}
-              </div>
+              <ProgramDescription text={offering.description} style={{ fontSize: 14, color: theme.textMuted, lineHeight: 1.65 }} />
             </Card>
           </div>
         )}

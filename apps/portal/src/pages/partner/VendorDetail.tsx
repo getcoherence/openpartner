@@ -5,6 +5,7 @@ import { api } from '../../api.js';
 import { TenantLink } from '../../tenant-link.js';
 import { Button, Card, EmptyState, ErrorBanner, Input, Page } from '../../ui.js';
 import { theme } from '../../theme.js';
+import { plainDescription } from '../../lib/description.js';
 import { TermsLines, type NetworkProgram } from './Discover.js';
 
 /** The Network's GET /vendors/:id: the brand and its published programs. */
@@ -92,9 +93,9 @@ export function VendorDetailPage() {
                         WebkitBoxOrient: 'vertical',
                         overflow: 'hidden',
                       }}
-                      title={o.description}
+                      title={plainDescription(o.description)}
                     >
-                      {o.description}
+                      {plainDescription(o.description)}
                     </p>
                   )}
                   <div style={{ marginTop: 12 }}>
