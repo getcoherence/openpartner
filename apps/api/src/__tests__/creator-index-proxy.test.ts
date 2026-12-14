@@ -407,6 +407,14 @@ describe.skipIf(skipIntegration)('creator index: ops console', () => {
       .send({ ...SETTINGS, discoverySources: { ...sources, creatorDatabase: true }, creatorDatabasePerRun: 100 });
     expect(withDatabase.status).toBe(200);
     expect(last('/admin/creator-index/settings')!.body).toMatchObject({ discoverySources: { creatorDatabase: true }, creatorDatabasePerRun: 100 });
+    // Every source the Network sends: the console sends back what it read.
+    const allSources = { ...sources, mediaKits: false, creatorDatabase: false, newsletters: true };
+    const withNewsletters = await request(app)
+      .put('/platform-admin/creator-index/settings')
+      .set('Cookie', cookie)
+      .send({ ...SETTINGS, discoverySources: allSources });
+    expect(withNewsletters.status).toBe(200);
+    expect(last('/admin/creator-index/settings')!.body).toMatchObject({ discoverySources: allSources });
     expect((await request(app).put('/platform-admin/creator-index/settings').set('Cookie', cookie).send({ ...SETTINGS, creatorDatabasePerRun: 501 })).status).toBe(400);
     expect((await request(app).put('/platform-admin/creator-index/settings').set('Cookie', cookie).send({ ...SETTINGS, memberStatsBudgetUsd: -1 })).status).toBe(400);
     const partial = await request(app)
