@@ -248,9 +248,12 @@ export function AdminPrograms() {
                 ) : (
                   <div style={{ display: 'flex', gap: 6 }}>
                     {!viewOnly && (
+                      // Not while the list refetches (as it does right after a
+                      // save): the form would open on the row from before it.
                       <button
                         type="button"
                         onClick={() => setEditing(c)}
+                        disabled={campaigns.isFetching}
                         style={smallActionStyle(theme.textMuted)}
                       >
                         Edit
@@ -414,6 +417,11 @@ function smallActionStyle(color: string): React.CSSProperties {
  * what makes "rate cut without losing creators" safe and matches the
  * grandfathering pattern of mature affiliate networks (Impact,
  * Partnerize).
+ *
+ * Save sends only what the admin changed since the form opened. The
+ * program may have changed since then (another tab, or a row from before
+ * the last save's refetch), and sending every field would quietly put
+ * those settings back.
  */
 function EditProgramDates({
   campaign,
@@ -426,56 +434,51 @@ function EditProgramDates({
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const [startsAt, setStartsAt] = useState(campaign.startsAt ? toDateTimeLocal(campaign.startsAt) : '');
-  const [endsAt, setEndsAt] = useState(campaign.endsAt ? toDateTimeLocal(campaign.endsAt) : '');
-  const [destinationUrl, setDestinationUrl] = useState(campaign.destinationUrl ?? '');
-  const [deepLinkDomains, setDeepLinkDomains] = useState(campaign.deepLinkAllowedDomains ?? '');
-  const [rules, setRules] = useState<CommissionSubRule[]>(normalizeRules(campaign.commissionRule));
-  const [customerReward, setCustomerReward] = useState<CustomerReward | null>(campaign.customerReward);
+  const [opened] = useState(() => editFieldsOf(campaign));
+  const [startsAt, setStartsAt] = useState(opened.startsAt);
+  const [endsAt, setEndsAt] = useState(opened.endsAt);
+  const [destinationUrl, setDestinationUrl] = useState(opened.destinationUrl);
+  const [deepLinkDomains, setDeepLinkDomains] = useState(opened.deepLinkDomains);
+  const [rules, setRules] = useState(opened.rules);
+  const [customerReward, setCustomerReward] = useState(opened.customerReward);
   const { whiteLabel } = useBrand();
-  const [shareOnNetwork, setShareOnNetwork] = useState(campaign.shareOnNetwork);
-  const [marketplaceDescription, setMarketplaceDescription] = useState(campaign.marketplaceDescription ?? '');
-  const [coverUrl, setCoverUrl] = useState<string | null>(campaign.marketplaceCoverUrl ?? null);
-  const [videoUrl, setVideoUrl] = useState(campaign.marketplaceVideoUrl ?? '');
-  const [categories, setCategories] = useState<string[]>(campaign.categories ?? []);
-  const [partnersMayCustomizeCode, setPartnersMayCustomizeCode] = useState(
-    campaign.partnersMayCustomizeCode ?? false,
-  );
-  const [holdbackDays, setHoldbackDays] = useState(
-    campaign.holdbackDays != null ? String(campaign.holdbackDays) : '0',
-  );
-  const [revenueEventTypes, setRevenueEventTypes] = useState((campaign.revenueEventTypes ?? []).join(', '));
-  const [renewalsStayWithPartner, setRenewalsStayWithPartner] = useState(
-    campaign.renewalsStayWithPartner ?? true,
-  );
-  const [recruiter, setRecruiter] = useState<RecruiterTerms>(recruiterTermsOf(campaign));
-  const [couponsYieldToLinks, setCouponsYieldToLinks] = useState(campaign.couponsYieldToLinks ?? false);
+  const [shareOnNetwork, setShareOnNetwork] = useState(opened.shareOnNetwork);
+  const [marketplaceDescription, setMarketplaceDescription] = useState(opened.marketplaceDescription);
+  const [coverUrl, setCoverUrl] = useState(opened.coverUrl);
+  const [videoUrl, setVideoUrl] = useState(opened.videoUrl);
+  const [categories, setCategories] = useState(opened.categories);
+  const [partnersMayCustomizeCode, setPartnersMayCustomizeCode] = useState(opened.partnersMayCustomizeCode);
+  const [holdbackDays, setHoldbackDays] = useState(opened.holdbackDays);
+  const [revenueEventTypes, setRevenueEventTypes] = useState(opened.revenueEventTypes);
+  const [renewalsStayWithPartner, setRenewalsStayWithPartner] = useState(opened.renewalsStayWithPartner);
+  const [recruiter, setRecruiter] = useState(opened.recruiter);
+  const [couponsYieldToLinks, setCouponsYieldToLinks] = useState(opened.couponsYieldToLinks);
 
   const save = useMutation({
-    mutationFn: () =>
-      api(`/programs/${campaign.id}`, {
-        method: 'PATCH',
-        body: {
-          startsAt: startsAt ? new Date(startsAt).toISOString() : null,
-          endsAt: endsAt ? new Date(endsAt).toISOString() : null,
-          destinationUrl: destinationUrl.trim(),
-          // null clears the list: deep links then stay locked to the destination.
-          deepLinkAllowedDomains: deepLinkDomains.trim() || null,
-          commissionRule: rules,
-          customerReward,
-          shareOnNetwork,
-          marketplaceDescription: marketplaceDescription.trim() || null,
-          marketplaceCoverUrl: coverUrl,
-          marketplaceVideoUrl: videoUrl.trim() || null,
-          categories,
-          partnersMayCustomizeCode,
-          holdbackDays: Number(holdbackDays) || 0,
-          revenueEventTypes: parseEventTypes(revenueEventTypes),
-          renewalsStayWithPartner,
-          ...recruiterTermsBody(recruiter),
-          couponsYieldToLinks,
-        },
-      }),
+    mutationFn: async () => {
+      const body = changedProgramFields(opened, {
+        startsAt,
+        endsAt,
+        destinationUrl,
+        deepLinkDomains,
+        rules,
+        customerReward,
+        shareOnNetwork,
+        marketplaceDescription,
+        coverUrl,
+        videoUrl,
+        categories,
+        partnersMayCustomizeCode,
+        holdbackDays,
+        revenueEventTypes,
+        renewalsStayWithPartner,
+        recruiter,
+        couponsYieldToLinks,
+      });
+      // Nothing changed: nothing to send, and Save still closes the form.
+      if (Object.keys(body).length === 0) return;
+      await api(`/programs/${campaign.id}`, { method: 'PATCH', body });
+    },
     onSuccess: onSaved,
   });
 
@@ -604,6 +607,103 @@ function EditProgramDates({
         <Button variant="secondary" onClick={onClose}>Cancel</Button>
       </div>
     </Card>
+  );
+}
+
+/** The edit form's inputs, as typed. */
+interface EditFields {
+  startsAt: string;
+  endsAt: string;
+  destinationUrl: string;
+  deepLinkDomains: string;
+  rules: CommissionSubRule[];
+  customerReward: CustomerReward | null;
+  shareOnNetwork: boolean;
+  marketplaceDescription: string;
+  coverUrl: string | null;
+  videoUrl: string;
+  categories: string[];
+  partnersMayCustomizeCode: boolean;
+  holdbackDays: string;
+  revenueEventTypes: string;
+  renewalsStayWithPartner: boolean;
+  recruiter: RecruiterTerms;
+  couponsYieldToLinks: boolean;
+}
+
+function editFieldsOf(campaign: Program): EditFields {
+  return {
+    startsAt: campaign.startsAt ? toDateTimeLocal(campaign.startsAt) : '',
+    endsAt: campaign.endsAt ? toDateTimeLocal(campaign.endsAt) : '',
+    destinationUrl: campaign.destinationUrl ?? '',
+    deepLinkDomains: campaign.deepLinkAllowedDomains ?? '',
+    rules: normalizeRules(campaign.commissionRule),
+    customerReward: campaign.customerReward,
+    shareOnNetwork: campaign.shareOnNetwork,
+    marketplaceDescription: campaign.marketplaceDescription ?? '',
+    coverUrl: campaign.marketplaceCoverUrl ?? null,
+    videoUrl: campaign.marketplaceVideoUrl ?? '',
+    categories: campaign.categories ?? [],
+    partnersMayCustomizeCode: campaign.partnersMayCustomizeCode ?? false,
+    holdbackDays: campaign.holdbackDays != null ? String(campaign.holdbackDays) : '0',
+    revenueEventTypes: (campaign.revenueEventTypes ?? []).join(', '),
+    renewalsStayWithPartner: campaign.renewalsStayWithPartner ?? true,
+    recruiter: recruiterTermsOf(campaign),
+    couponsYieldToLinks: campaign.couponsYieldToLinks ?? false,
+  };
+}
+
+/** Every field the edit form can PATCH, from its inputs. */
+function editBody(f: EditFields): Record<string, unknown> {
+  return {
+    startsAt: f.startsAt ? new Date(f.startsAt).toISOString() : null,
+    endsAt: f.endsAt ? new Date(f.endsAt).toISOString() : null,
+    destinationUrl: f.destinationUrl.trim(),
+    // null clears the list: deep links then stay locked to the destination.
+    deepLinkAllowedDomains: f.deepLinkDomains.trim() || null,
+    commissionRule: f.rules,
+    customerReward: f.customerReward,
+    shareOnNetwork: f.shareOnNetwork,
+    marketplaceDescription: f.marketplaceDescription.trim() || null,
+    marketplaceCoverUrl: f.coverUrl,
+    marketplaceVideoUrl: f.videoUrl.trim() || null,
+    categories: f.categories,
+    partnersMayCustomizeCode: f.partnersMayCustomizeCode,
+    holdbackDays: Number(f.holdbackDays) || 0,
+    revenueEventTypes: parseEventTypes(f.revenueEventTypes),
+    renewalsStayWithPartner: f.renewalsStayWithPartner,
+    ...recruiterTermsBody(f.recruiter),
+    couponsYieldToLinks: f.couponsYieldToLinks,
+  };
+}
+
+/**
+ * The PATCH body for a save: the fields whose value differs from the one
+ * the form opened with. Both sides go through editBody, so a value the
+ * form only reformats (a start time's seconds, a JSON key order) isn't a
+ * change. A field changed and changed back isn't either.
+ */
+function changedProgramFields(opened: EditFields, now: EditFields): Record<string, unknown> {
+  const before = editBody(opened);
+  const after = editBody(now);
+  const changed = Object.fromEntries(
+    Object.entries(after).filter(([key, value]) => stableJson(value) !== stableJson(before[key])),
+  );
+  // The recruiter share and its months are one setting: send both or neither.
+  if ('recruiterCommissionPercent' in changed || 'recruiterCommissionMonths' in changed) {
+    changed.recruiterCommissionPercent = after.recruiterCommissionPercent;
+    changed.recruiterCommissionMonths = after.recruiterCommissionMonths;
+  }
+  return changed;
+}
+
+/** JSON with object keys sorted, so two equal values compare equal however
+ *  their keys are ordered (Postgres jsonb reorders them). */
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_key, v: unknown) =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : v,
   );
 }
 
