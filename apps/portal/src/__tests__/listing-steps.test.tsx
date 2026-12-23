@@ -26,6 +26,7 @@ function pending(overrides: Partial<BrandOnboardingStatus> = {}): BrandOnboardin
     trialEndsAt: null,
     trialDaysRemaining: null,
     trackingInstalled: false,
+    logoSet: true,
     approvalStatus: 'pending',
     complete: false,
     ...overrides,
@@ -44,13 +45,20 @@ describe('listingSteps', () => {
     expect(l.title).toBe('Get listed');
     expect(l.steps.map((s) => `${s.number}:${s.key}:${s.done}`)).toEqual([
       '1:program:true',
-      '2:marketplace:true',
-      '3:tracking:false',
-      '4:review:false',
+      '2:logo:true',
+      '3:marketplace:true',
+      '4:tracking:false',
+      '5:review:false',
     ]);
     expect(l.next?.key).toBe('tracking');
     expect(l.next?.href).toBe('/admin/tracking-health');
-    expect(l.steps[3]).toMatchObject({ hint: 'After the steps above', href: null });
+    expect(l.steps[4]).toMatchObject({ hint: 'After the steps above', href: null });
+  });
+
+  it('review waits on the logo too; an API that doesn’t ask for one has no such step', () => {
+    const l = listingSteps(pending({ logoSet: false, trackingInstalled: true }), opts)!;
+    expect(l.next).toMatchObject({ key: 'logo', number: 2, label: 'Add your logo', href: '/admin/settings' });
+    expect(listingSteps(pending({ logoSet: undefined }), opts)!.steps.map((s) => s.key)).toEqual(['program', 'marketplace', 'tracking', 'review']);
   });
 
   it('leaves only our review once the brand has done its steps', () => {
@@ -67,7 +75,7 @@ describe('listingSteps', () => {
 
   it('the marketplace step is optional: it never holds review up', () => {
     const l = listingSteps(pending({ networkConnected: false, offeringPublishedCount: 0 }), opts)!;
-    expect(l.steps[1]).toMatchObject({ key: 'marketplace', done: false, hint: 'Optional', href: '/admin/network' });
+    expect(l.steps[2]).toMatchObject({ key: 'marketplace', done: false, hint: 'Optional', href: '/admin/network' });
     expect(l.next?.key).toBe('tracking');
     expect(listingSteps(pending({ networkConnected: false, offeringPublishedCount: 0, trackingInstalled: true }), opts)!.next).toBeNull();
   });
@@ -75,7 +83,7 @@ describe('listingSteps', () => {
   it('a white-label brand has no marketplace step', () => {
     const l = listingSteps(pending(), { whiteLabel: true, tenantBase: '' })!;
     expect(l.title).toBe('Go live');
-    expect(l.steps.map((s) => s.key)).toEqual(['program', 'tracking', 'review']);
+    expect(l.steps.map((s) => s.key)).toEqual(['program', 'logo', 'tracking', 'review']);
   });
 });
 
@@ -109,9 +117,9 @@ describe('Dashboard card for a brand in review', () => {
     const page = renderDashboard();
     expect(await page.findByText('Get listed')).toBeTruthy();
     expect(page.queryByText('Getting started')).toBeNull();
-    const tracking = page.getByText('Step 3: Set up tracking');
+    const tracking = page.getByText('Step 4: Set up tracking');
     expect(tracking.closest('a')?.getAttribute('href')).toBe('/admin/tracking-health');
-    const review = page.getByText('Step 4: We approve your brand');
+    const review = page.getByText('Step 5: We approve your brand');
     expect(review.closest('a')).toBeNull();
     expect(page.getByText('After the steps above')).toBeTruthy();
     // A pending brand can't invite anyone yet, so that row is gone; billing stays.

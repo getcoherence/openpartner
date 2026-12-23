@@ -713,6 +713,7 @@ export function opsBrandReadyForReviewEmail(
     `  Slug:      ${slug}`,
     `  Admin:     ${adminEmails.length ? adminEmails.join(', ') : '(none on file)'}`,
     `  Program:   created`,
+    `  Logo:      added`,
     `  Tracking:  verified`,
     ``,
     `The brand has been told it is in review and will hear by email.`,

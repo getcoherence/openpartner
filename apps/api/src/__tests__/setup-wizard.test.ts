@@ -33,6 +33,7 @@ delete process.env.PLATFORM_OPS_EMAIL;
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const GSTIN = '27AAPFU0939F1ZV';
+const LOGO_URL = 'https://cdn.test/logo.png';
 
 const h = vi.hoisted(() => ({
   calls: [] as Array<[string, unknown]>,
@@ -229,10 +230,11 @@ describe('setupWizardStatus', () => {
     expect(setupWizardStatus({ ...held, multiTenant: false })).toMatchObject({ available: false, redirect: false, required: false });
     expect(setupWizardStatus(base).required).toBe(false);
   });
-  it('the hold lasts until the brand has a program and verified tracking, and ends on approval', () => {
-    const pending = { approvalStatus: 'pending' as const, campaignCount: 1, trackingInstalled: false };
+  it('the hold lasts until the brand has a program, a logo and verified tracking, and ends on approval', () => {
+    const pending = { approvalStatus: 'pending' as const, campaignCount: 1, logoSet: true, trackingInstalled: false };
     expect(setupWizardRequired(pending)).toBe(true);
     expect(setupWizardRequired({ ...pending, campaignCount: 0, trackingInstalled: true })).toBe(true);
+    expect(setupWizardRequired({ ...pending, trackingInstalled: true, logoSet: false })).toBe(true);
     expect(setupWizardRequired({ ...pending, trackingInstalled: true })).toBe(false);
     // "Approve anyway" is the way out for a brand that can't verify yet.
     expect(setupWizardRequired({ ...pending, approvalStatus: 'approved' })).toBe(false);
@@ -316,7 +318,7 @@ describe.skipIf(skipIntegration)('wizard status and progress', () => {
     expect((await status(b.slug)).wizard).toMatchObject({ available: false, redirect: false });
   });
 
-  it('holds a brand in review until it has a program and verified tracking, with the switch off', async () => {
+  it('holds a brand in review until it has a program, a logo and verified tracking, with the switch off', async () => {
     const b = await brand();
     expect((await status(b.slug)).wizard).toMatchObject({ available: true, redirect: true, required: true });
 
@@ -326,9 +328,17 @@ describe.skipIf(skipIntegration)('wizard status and progress', () => {
     await onboarding(b.slug, { wizardCompleted: true });
     expect((await status(b.slug)).wizard).toMatchObject({ available: true, redirect: true, required: true });
 
-    // The test click passes: its steps are done, and the portal opens.
+    // The test click passes, but there is still no logo.
     await db(TABLES.Tenant).where({ id: b.id }).update({ trackingTestPassedAt: new Date() });
-    expect((await status(b.slug)).wizard).toMatchObject({ available: false, redirect: false, required: false });
+    let s = await status(b.slug);
+    expect(s.logoSet).toBe(false);
+    expect(s.wizard).toMatchObject({ redirect: true, required: true });
+
+    // With one, its steps are done, and the portal opens.
+    await db(TABLES.Tenant).where({ id: b.id }).update({ logoUrl: LOGO_URL });
+    s = await status(b.slug);
+    expect(s.logoSet).toBe(true);
+    expect(s.wizard).toMatchObject({ available: false, redirect: false, required: false });
   });
 
   it('an operator approving a brand that never verified lets it out', async () => {
@@ -629,7 +639,7 @@ describe.skipIf(skipIntegration)('ops alert: a brand in review finished its step
   const run = async () => (await import('../brand-ready-for-review.js')).alertOpsToBrandsReadyForReview();
   const about = (slug: string) => sent.filter((m) => m.to === 'ops-inbox@openpartner.test' && m.subject.includes(slug));
 
-  it('emails ops once, when the brand has both a program and verified tracking', async () => {
+  it('emails ops once, when the brand has a program, a logo and verified tracking', async () => {
     const b = await brand();
     await run();
     expect(about(b.slug)).toHaveLength(0);
@@ -639,7 +649,12 @@ describe.skipIf(skipIntegration)('ops alert: a brand in review finished its step
     await run();
     expect(about(b.slug)).toHaveLength(0);
 
+    // Nor is verified tracking, without a logo.
     await db(TABLES.Tenant).where({ id: b.id }).update({ trackingTestPassedAt: new Date() });
+    await run();
+    expect(about(b.slug)).toHaveLength(0);
+
+    await db(TABLES.Tenant).where({ id: b.id }).update({ logoUrl: LOGO_URL });
     const first = await run();
     expect(first.alerted).toBeGreaterThanOrEqual(1);
     const [mail] = about(b.slug);
@@ -653,16 +668,16 @@ describe.skipIf(skipIntegration)('ops alert: a brand in review finished its step
   });
 
   it('says nothing about a brand that is already approved, or verified with no program', async () => {
-    const approved = await brand({ approvalStatus: 'approved', trackingTestPassedAt: new Date() });
+    const approved = await brand({ approvalStatus: 'approved', trackingTestPassedAt: new Date(), logoUrl: LOGO_URL });
     await program(approved.id);
-    const noProgram = await brand({ trackingTestPassedAt: new Date() });
+    const noProgram = await brand({ trackingTestPassedAt: new Date(), logoUrl: LOGO_URL });
     await run();
     expect(about(approved.slug)).toHaveLength(0);
     expect(about(noProgram.slug)).toHaveLength(0);
   });
 
   it('a send that fails is retried on the next run', async () => {
-    const b = await brand({ trackingTestPassedAt: new Date() });
+    const b = await brand({ trackingTestPassedAt: new Date(), logoUrl: LOGO_URL });
     await program(b.id);
     const { __setMailerForTests } = await import('../mailer.js');
     __setMailerForTests({

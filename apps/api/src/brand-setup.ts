@@ -8,6 +8,9 @@
  * every brand stays cheap and an outage can't skew it):
  *
  *   program   — at least one program exists
+ *   logo      — the brand has a logo (brands in review only: the wizard
+ *               requires it of them, and one approved before that isn't
+ *               chased for it)
  *   listing   — a program is shared to the marketplace (on-Network,
  *               non-white-label brands only; a white-label brand is
  *               isolated from the marketplace by design, and a brand that
@@ -32,7 +35,7 @@ import { TABLES, type TenantRow } from '@openpartner/db';
 import { ONBOARDING_CONFIG_KEY } from './onboarding-settings.js';
 import { trackingVerifiedFor } from './tracking-verification.js';
 
-export type SetupStepKey = 'program' | 'listing' | 'tracking' | 'partners';
+export type SetupStepKey = 'program' | 'logo' | 'listing' | 'tracking' | 'partners';
 
 export interface SetupStep {
   key: SetupStepKey;
@@ -50,6 +53,7 @@ export interface BrandSetup {
 
 export const SETUP_STEP_LABELS: Record<SetupStepKey, string> = {
   program: 'Create your first program',
+  logo: 'Add your logo',
   listing: 'List your program on the OpenPartner marketplace',
   tracking: 'Verify tracking: send a test click and link it to a customer (script, Stripe checkout or API)',
   partners: 'Invite your first partner',
@@ -61,8 +65,8 @@ export async function brandSetupFor(db: Knex, tenantIds: string[]): Promise<Map<
 
   const tenants = (await db<TenantRow>(TABLES.Tenant)
     .whereIn('id', tenantIds)
-    .select('id', 'approvalStatus', 'whiteLabel', 'couponIntegrationVerifiedAt')) as Array<
-    Pick<TenantRow, 'id' | 'approvalStatus' | 'whiteLabel' | 'couponIntegrationVerifiedAt'>
+    .select('id', 'approvalStatus', 'whiteLabel', 'couponIntegrationVerifiedAt', 'logoUrl')) as Array<
+    Pick<TenantRow, 'id' | 'approvalStatus' | 'whiteLabel' | 'couponIntegrationVerifiedAt' | 'logoUrl'>
   >;
 
   const programs = (await db(TABLES.Program)
@@ -106,6 +110,9 @@ export async function brandSetupFor(db: Knex, tenantIds: string[]): Promise<Map<
     const steps: SetupStep[] = [
       { key: 'program', label: SETUP_STEP_LABELS.program, done: Number(p?.total ?? 0) > 0 },
     ];
+    if (t.approvalStatus === 'pending') {
+      steps.push({ key: 'logo', label: SETUP_STEP_LABELS.logo, done: !!t.logoUrl });
+    }
     if (onNetwork.has(t.id) && !t.whiteLabel && !listingSkipped.has(t.id)) {
       steps.push({ key: 'listing', label: SETUP_STEP_LABELS.listing, done: Number(p?.listed ?? 0) > 0 });
     }

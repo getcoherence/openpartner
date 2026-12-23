@@ -1335,7 +1335,7 @@ async function stripePayments(db: Knex, tenantId: string, from: Date, to: Date, 
 
 /** `promise`, or a rejection once `ms` have passed. The work itself may run
  *  on; nobody waits for it. */
-function within<T>(promise: Promise<T>, ms: number): Promise<T> {
+export function within<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(Object.assign(new Error('timed out'), { name: 'TimeoutError' })), ms);

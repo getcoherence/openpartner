@@ -20,7 +20,7 @@
  */
 
 import { getBrandStripeSettings, setBrandStripeSettings } from '../brand-stripe.js';
-import { Router, type NextFunction, type Request, type Response } from 'express';
+import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import { offsetDateTime, z } from '../zod.js';
 import { ulid } from 'ulid';
 import {
@@ -43,7 +43,10 @@ import { clearSessionCookie, consumeMagicLink, issueMagicLink } from '../auth-se
 import { getMailer } from '../mailer.js';
 import { marketplacePolicyWarningEmail, platformAdminSigninEmail } from '../email-templates.js';
 import { getPortalBaseUrl } from '../portal-url.js';
-import { getTenancyMode } from '../tenancy.js';
+import { getTenancyMode, withTenantTransaction } from '../tenancy.js';
+import { findSiteImages } from '../brand-site-images.js';
+import { sendHeartbeat } from '../network-client.js';
+import { MAX_UPLOAD_BYTES, storeLogo, UploadError } from '../storage.js';
 import {
   COUNTRY_ACCESS_DEFAULTS,
   getCountryAccessSettings,
@@ -417,6 +420,7 @@ platformAdminRouter.get('/platform-admin/brands', requirePlatformAdmin, async (r
     'billingPlan',
     'createdAt',
     'metadata',
+    'logoUrl',
   );
 
   // Primary (oldest, non-revoked) admin email per tenant.
@@ -479,6 +483,7 @@ platformAdminRouter.get('/platform-admin/brands', requirePlatformAdmin, async (r
       id: t.id,
       slug: t.slug,
       displayName: t.displayName,
+      logoUrl: t.logoUrl,
       approvalStatus: t.approvalStatus,
       status: t.status,
       approvalReason: t.approvalReason,
@@ -594,6 +599,86 @@ platformAdminRouter.post(
     if (!tenant) return res.status(404).json({ error: 'brand_not_found' });
     await approveBrand(db, tenant, req.platformAdminActor!, { reinstate: true });
     res.json({ ok: true, approvalStatus: 'approved' });
+  },
+);
+
+// --------------------------------------------------------------------------
+// A logo for a brand that has none
+// --------------------------------------------------------------------------
+//
+// The setup wizard asks a new brand for its logo (routes/onboarding.ts).
+// One approved before that shows a letter tile on the marketplace, so an
+// operator can find it on the brand's own site and save it. Only ever where
+// there is none: a logo the brand chose is the brand's to change.
+
+/** The logo on the brand's own site, for the operator to look at. Saves
+ *  nothing. `site` is null when the brand has no program to look at. */
+platformAdminRouter.get(
+  '/platform-admin/brands/:id/site-logo',
+  requirePlatformAdmin,
+  requirePlatformAdminWrite,
+  async (req, res) => {
+    const tenant = await loadTenant(req.params.id!);
+    if (!tenant) return res.status(404).json({ error: 'brand_not_found' });
+    const program = await db<ProgramRow>(TABLES.Program)
+      .where({ tenantId: tenant.id })
+      .orderBy([{ column: 'shareOnNetwork', order: 'desc' }, 'createdAt'])
+      .first('destinationUrl');
+    if (!program) return res.json({ site: null, logo: null });
+    const { logo } = await findSiteImages(program.destinationUrl);
+    res.json({
+      site: program.destinationUrl,
+      logo: logo && { contentType: logo.contentType, data: logo.bytes.toString('base64') },
+    });
+  },
+);
+
+platformAdminRouter.post(
+  '/platform-admin/brands/:id/logo',
+  requirePlatformAdmin,
+  requirePlatformAdminWrite,
+  express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: MAX_UPLOAD_BYTES }),
+  async (req, res) => {
+    const body: unknown = req.body;
+    if (!Buffer.isBuffer(body) || body.length === 0) return res.status(400).json({ error: 'empty_body' });
+    const tenant = await loadTenant(req.params.id!);
+    if (!tenant) return res.status(404).json({ error: 'brand_not_found' });
+    if (tenant.logoUrl) return res.status(409).json({ error: 'brand_has_logo' });
+
+    let logoUrl: string;
+    try {
+      logoUrl = await storeLogo(tenant.id, req.header('content-type'), body);
+    } catch (err) {
+      if (err instanceof UploadError) return res.status(400).json({ error: err.code, detail: err.message });
+      throw err;
+    }
+    const saved = await db.transaction(async (trx) => {
+      // Asked again here: the brand may have uploaded its own meanwhile.
+      const rows = await trx<TenantRow>(TABLES.Tenant)
+        .where({ id: tenant.id })
+        .whereNull('logoUrl')
+        .update({ logoUrl, updatedAt: new Date() });
+      if (rows === 0) return false;
+      await writeAudit(trx, {
+        actor: req.platformAdminActor!,
+        action: 'brand.logo_set',
+        targetType: 'tenant',
+        targetId: tenant.id,
+        detail: { logoUrl },
+      });
+      return true;
+    });
+    if (!saved) return res.status(409).json({ error: 'brand_has_logo' });
+
+    // On the marketplace now rather than at the next hourly heartbeat.
+    if (tenant.status === 'active') {
+      try {
+        await withTenantTransaction(tenant.id, (trx) => sendHeartbeat(trx, tenant.id));
+      } catch (err) {
+        console.error('[platform-admin] heartbeat after setting a logo failed', err);
+      }
+    }
+    res.json({ logoUrl });
   },
 );
 

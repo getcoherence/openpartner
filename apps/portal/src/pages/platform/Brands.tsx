@@ -4,6 +4,7 @@ import { alpha, theme } from '../../theme.js';
 import { countryName } from '../../lib/CountryField.js';
 import { Button, Card, ErrorBanner, Label, Page, Select, Textarea, formatDate } from '../../ui.js';
 import { ApprovalBadge, Pill, StatusBadge } from './components.js';
+import { BrandLogoForm, LogoTile } from './BrandLogoForm.js';
 import { TrackingGatePanel } from './TrackingGate.js';
 import { SetupWizardPanel } from './SetupWizardSettings.js';
 import { BrandStripePanel } from './BrandStripeSettings.js';
@@ -189,8 +190,8 @@ function BrandCard({
 }) {
   // 'reject' for a pending brand, 'remove' for a retroactive takedown of an
   // already-approved brand — both hit the reject endpoint. 'warn' is the
-  // marketplace policy warning.
-  const [form, setForm] = useState<null | 'reject' | 'remove' | 'warn'>(null);
+  // marketplace policy warning. 'logo' adds one to a brand that has none.
+  const [form, setForm] = useState<null | 'reject' | 'remove' | 'warn' | 'logo'>(null);
   const [showPrograms, setShowPrograms] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const qc = useQueryClient();
@@ -240,6 +241,7 @@ function BrandCard({
       >
         <div style={{ minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {brand.logoUrl && <LogoTile src={brand.logoUrl} name={brand.displayName} size={28} />}
             <span style={{ fontSize: 15, fontWeight: 600 }}>{brand.displayName}</span>
             <ApprovalBadge status={brand.approvalStatus} />
             <StatusBadge status={brand.status} />
@@ -251,6 +253,7 @@ function BrandCard({
                   : { bg: theme.warnSoft, fg: theme.warn }
               }
             />
+            {live && !brand.logoUrl && <Pill label="no logo" tone={{ bg: theme.warnSoft, fg: theme.warn }} />}
           </div>
           <div style={{ fontSize: 12, color: theme.textDim, marginTop: 2, fontFamily: theme.fontMono }}>
             /t/{brand.slug}/
@@ -261,6 +264,11 @@ function BrandCard({
             {live && !brand.setupComplete && (
               <Button size="sm" variant="ghost" disabled={remind.isPending} onClick={() => remind.mutate()}>
                 {remind.isPending ? 'Sending…' : 'Send setup reminder'}
+              </Button>
+            )}
+            {live && !brand.logoUrl && (
+              <Button size="sm" variant="secondary" onClick={() => setForm(form === 'logo' ? null : 'logo')}>
+                Find logo
               </Button>
             )}
             {live && (
@@ -380,6 +388,19 @@ function BrandCard({
         <div style={{ marginTop: 10 }}>
           <ErrorBanner error={friendlyPlatformError(remind.error ?? warn.error)} />
         </div>
+      )}
+
+      {form === 'logo' && !brand.logoUrl && (
+        <BrandLogoForm
+          brandId={brand.id}
+          brandName={brand.displayName}
+          onCancel={() => setForm(null)}
+          onSaved={() => {
+            setForm(null);
+            setNotice('Logo saved.');
+            void refresh();
+          }}
+        />
       )}
 
       {form === 'warn' && (

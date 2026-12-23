@@ -27,6 +27,8 @@ import { WIZARD_LAST_STEP, readOnboardingSettings, saveOnboardingSettings } from
 import { db as platformDb } from '../db.js';
 import { getSetupWizardSettings, getSupportSettings, getTrackingGateSettings } from '../platform-settings.js';
 import { isTrackingVerified } from '../tracking-verification.js';
+import { findSiteImages, type SiteImage } from '../brand-site-images.js';
+import { KeyedLimiter } from '../middleware/rate-limit.js';
 
 export const onboardingRouter = Router();
 
@@ -55,6 +57,8 @@ interface BrandOnboardingStatus {
   /** OpenPartner has seen real conversion data (SDK identify / events /
    *  a verified coupon redemption) — partners can actually be credited. */
   trackingInstalled: boolean;
+  /** The brand has a logo. Required of a brand in review. */
+  logoSet: boolean;
   /** Brand review state; a pending brand's listing stays hidden. */
   approvalStatus: 'pending' | 'approved' | 'rejected';
   /** True once everything actionable is done — card hides. */
@@ -117,17 +121,19 @@ export function setupWizardStatus(input: {
 
 /**
  * A hosted brand in signup review is held in the wizard until the steps that
- * are its own are done: a program, and verified tracking (the wizard's last
- * step, tracking-verification.ts). We approve after that, so until then no
+ * are its own are done: a program, a logo (a listing without one looks
+ * abandoned), and verified tracking (the wizard's last step,
+ * tracking-verification.ts). We approve after that, so until then no
  * other page helps it. An approved brand is never held, which is also the
  * way out for one that can't verify yet: an operator's "Approve anyway".
  */
 export function setupWizardRequired(input: {
   approvalStatus: 'pending' | 'approved' | 'rejected';
   campaignCount: number;
+  logoSet: boolean;
   trackingInstalled: boolean;
 }): boolean {
-  return input.approvalStatus === 'pending' && !(input.campaignCount > 0 && input.trackingInstalled);
+  return input.approvalStatus === 'pending' && !(input.campaignCount > 0 && input.logoSet && input.trackingInstalled);
 }
 
 onboardingRouter.get('/admin/onboarding-status', requireAuth, requireAdmin, async (req, res) => {
@@ -141,7 +147,8 @@ onboardingRouter.get('/admin/onboarding-status', requireAuth, requireAdmin, asyn
   // tick these boxes from other tenants' rows.
   const programRow = await db(TABLES.Config).where({ tenantId, key: 'program_settings' }).first();
   const programName = ((programRow?.value as { programName?: string })?.programName ?? '').trim();
-  const tenant = await db('Tenant').where({ id: tenantId }).first(['displayName']);
+  const tenant = await db('Tenant').where({ id: tenantId }).first(['displayName', 'logoUrl']);
+  const logoSet = !!tenant?.logoUrl;
   const displayName = ((tenant?.displayName as string | undefined) ?? '').trim();
   const brandInfoComplete = programName.length > 0 || displayName.length > 0;
 
@@ -240,7 +247,7 @@ onboardingRouter.get('/admin/onboarding-status', requireAuth, requireAdmin, asyn
     completedAt: onboarding.wizardCompletedAt,
     exitedAt: onboarding.wizardExitedAt,
     step: onboarding.wizardStep,
-    required: setupWizardRequired({ approvalStatus, campaignCount, trackingInstalled }),
+    required: setupWizardRequired({ approvalStatus, campaignCount, logoSet, trackingInstalled }),
   });
 
   const out: BrandOnboardingStatus = {
@@ -255,6 +262,7 @@ onboardingRouter.get('/admin/onboarding-status', requireAuth, requireAdmin, asyn
     trialEndsAt: trialEndsAt ? trialEndsAt.toISOString() : null,
     trialDaysRemaining,
     trackingInstalled,
+    logoSet,
     approvalStatus,
     complete,
     wizard,
@@ -283,6 +291,32 @@ onboardingRouter.get('/admin/setup-lock', requireAuth, requireAdmin, async (req,
     trackingVerified: verified,
     trackingGateFrom: enforceFrom,
   });
+});
+
+/** Each lookup is a dozen or so fetches of someone's site. */
+const siteImagesLimit = new KeyedLimiter(20, 60 * 60_000);
+
+const inline = (image: SiteImage | null) =>
+  image && { contentType: image.contentType, data: image.bytes.toString('base64') };
+
+/**
+ * `?programId=`: the logo and cover image found on the site that program
+ * sends visitors to (brand-site-images.ts), for the setup wizard to offer.
+ * The files come back in the body and nothing is saved: what the brand keeps,
+ * the portal uploads like any other (POST /uploads/logo, /uploads/program-cover).
+ * Either is null when the site has none we can use.
+ */
+onboardingRouter.get('/admin/site-images', requireAuth, requireAdmin, async (req, res) => {
+  const { db, tenantId } = tenantOf(req);
+  const query = z.object({ programId: z.string().min(1).max(64) }).safeParse(req.query);
+  if (!query.success) return res.status(400).json({ error: 'invalid_query', detail: query.error.flatten() });
+  const program = await db<ProgramRow>(TABLES.Program)
+    .where({ tenantId, id: query.data.programId })
+    .first('destinationUrl');
+  if (!program) return res.status(404).json({ error: 'program_not_found' });
+  if (!siteImagesLimit.hit(tenantId)) return res.status(429).json({ error: 'too_many_lookups' });
+  const found = await findSiteImages(program.destinationUrl);
+  res.json({ logo: inline(found.logo), cover: inline(found.cover) });
 });
 
 /**

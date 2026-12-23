@@ -3,7 +3,7 @@ import { TABLES } from '@openpartner/db';
 import { requireAuth, requireAdmin } from '../auth.js';
 import { afterCommit, tenantOf } from '../tenancy.js';
 import { sendHeartbeat } from '../network-client.js';
-import { fsStorageDir, getStorage, MAX_UPLOAD_BYTES, newUploadKey, UploadError, validateImageUpload } from '../storage.js';
+import { fsStorageDir, getStorage, MAX_UPLOAD_BYTES, newUploadKey, storeLogo, UploadError, validateImageUpload } from '../storage.js';
 import { brandAssetUploadHandler, handleBrandAssetUpload } from './brand-resources.js';
 
 export const uploadsRouter = Router();
@@ -42,17 +42,13 @@ uploadsRouter.post(
     if (!Buffer.isBuffer(body) || body.length === 0) {
       return res.status(400).json({ error: 'empty_body' });
     }
-    let validated;
+    let url: string;
     try {
-      validated = validateImageUpload(req.header('content-type'), body.length);
+      url = await storeLogo(tenantId, req.header('content-type'), body);
     } catch (err) {
       if (err instanceof UploadError) return res.status(400).json({ error: err.code, detail: err.message });
       throw err;
     }
-
-    const key = newUploadKey(`tenants/${tenantId}/logos`, validated.ext);
-    await getStorage().put(key, body, { contentType: validated.contentType });
-    const url = getStorage().publicUrl(key);
 
     await db(TABLES.Tenant).where({ id: tenantId }).update({ logoUrl: url, updatedAt: new Date() });
 

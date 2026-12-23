@@ -24,13 +24,15 @@ export interface BrandOnboardingStatus {
   trialDaysRemaining: number | null;
   /** Absent on an older API — treated as not-yet-known (step hidden). */
   trackingInstalled?: boolean;
+  /** Absent on an older API, which doesn't require one (step hidden). */
+  logoSet?: boolean;
   approvalStatus?: 'pending' | 'approved' | 'rejected';
   complete: boolean;
   /** The first-run setup wizard; absent on an older API. */
   wizard?: { available: boolean; required?: boolean };
 }
 
-export type ListingStepKey = 'program' | 'marketplace' | 'tracking' | 'review';
+export type ListingStepKey = 'program' | 'logo' | 'marketplace' | 'tracking' | 'review';
 
 export interface ListingStep {
   key: ListingStepKey;
@@ -70,6 +72,15 @@ export function listingSteps(
       href: `${tenantBase}/admin/programs`,
     },
   ];
+  if (data.logoSet !== undefined) {
+    mine.push({
+      key: 'logo',
+      label: 'Add your logo',
+      done: data.logoSet,
+      skipped: false,
+      href: `${tenantBase}/admin/settings`,
+    });
+  }
   // A white-label brand is kept off the marketplace, so it has no such step.
   if (!whiteLabel) {
     mine.push({
@@ -92,7 +103,7 @@ export function listingSteps(
     });
   }
   // The marketplace is the brand's choice, so it never holds review up: what
-  // we wait for is a program and verified tracking, as the wizard does
+  // we wait for is a program, a logo and verified tracking, as the wizard does
   // (setupWizardRequired on the API).
   const next = mine.find((s) => !s.done && s.key !== 'marketplace') ?? null;
   const steps: ListingStep[] = mine.map((s, i) => ({ ...s, number: i + 1 }));

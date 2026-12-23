@@ -2,8 +2,8 @@
  * "Ready to approve": tell platform ops when a brand in signup review has
  * finished the steps that are its own.
  *
- * A pending brand is held in the setup wizard until it has a program and
- * verified tracking (setupWizardRequired, routes/onboarding.ts). The moment
+ * A pending brand is held in the setup wizard until it has a program, a logo
+ * and verified tracking (setupWizardRequired, routes/onboarding.ts). The moment
  * that is true the brand is told "In review. We'll email you", and the next
  * move is ours, so the operator hears about it here rather than by looking
  * at the Brands tab.
@@ -31,7 +31,7 @@ const ALERTED_KEY = 'brand_ready_for_review_alerted';
 const ALERTED_MEMORY = 2000;
 
 export interface ReadyForReviewResult {
-  /** Pending brands with a program and verified tracking. */
+  /** Pending brands with a program, a logo and verified tracking. */
   ready: number;
   /** Of those, announced on this run. */
   alerted: number;
@@ -43,6 +43,7 @@ export async function alertOpsToBrandsReadyForReview(): Promise<ReadyForReviewRe
 
   const pending = (await db(TABLES.Tenant)
     .where({ approvalStatus: 'pending' })
+    .whereNotNull('logoUrl')
     .whereExists(function hasProgram() {
       void this.select(db.raw('1')).from(TABLES.Program).whereRaw('?? = ??', [`${TABLES.Program}.tenantId`, `${TABLES.Tenant}.id`]);
     })

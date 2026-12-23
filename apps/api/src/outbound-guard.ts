@@ -1,8 +1,9 @@
 /**
  * SSRF guard for server-side outbound HTTP — webhook deliveries
- * (webhook-dispatcher.ts), partner postbacks (partner-postback.ts) and the
- * setup checks' fetch of a program's destination (setup-checks.ts), which
- * follows redirects itself, one guarded hop at a time.
+ * (webhook-dispatcher.ts), partner postbacks (partner-postback.ts), the
+ * setup checks' fetch of a program's destination (setup-checks.ts) and the
+ * logo lookup on a brand's site (brand-site-images.ts). Those last two follow
+ * redirects themselves, one guarded hop at a time.
  * Both fetch attacker-influenced URLs (a tenant admin sets webhook URLs; a
  * PARTNER sets postback URLs) and are usable as scan oracles (the webhook
  * test route returns status/error; postbacks store lastStatus/lastError).
@@ -244,6 +245,8 @@ export interface SafeFetchInit {
   /** Read at most this many bytes of the response body into `body`.
    *  Unset: the body is never read. */
   readBody?: number;
+  /** The same for a file: that many bytes, undecoded, into `bytes`. */
+  readBytes?: number;
 }
 
 export interface SafeFetchResult {
@@ -253,6 +256,8 @@ export interface SafeFetchResult {
   headers: Headers;
   /** The first `readBody` bytes of the body, as UTF-8, when asked for. */
   body?: string;
+  /** The first `readBytes` bytes of the body, when asked for. */
+  bytes?: Buffer;
 }
 
 /**
@@ -260,7 +265,8 @@ export interface SafeFetchResult {
  * stable code) for policy violations before any socket opens; propagates
  * genuine network errors from the request itself. Never follows redirects:
  * a caller that does validates every hop by calling this again. The
- * response body is never read unless `readBody` asks for its first bytes.
+ * response body is never read unless `readBody` or `readBytes` asks for its
+ * first bytes.
  */
 export async function safeFetch(
   rawUrl: string,
@@ -297,9 +303,15 @@ export async function safeFetch(
       dispatcher: dispatcher as any,
     });
     const status = res.status;
-    const body = init.readBody && res.body ? await readCapped(res.body, init.readBody) : undefined;
+    const max = init.readBytes ?? init.readBody;
+    const read = max && res.body ? await readCapped(res.body, max) : undefined;
     // A 3xx (or opaque redirect status 0) is a non-delivery: we never follow.
-    return { status, ok: status >= 200 && status < 300, headers: res.headers, ...(body !== undefined ? { body } : {}) };
+    return {
+      status,
+      ok: status >= 200 && status < 300,
+      headers: res.headers,
+      ...(read ? (init.readBytes ? { bytes: read } : { body: read.toString('utf8') }) : {}),
+    };
   } finally {
     try {
       await res?.body?.cancel();
@@ -311,7 +323,7 @@ export async function safeFetch(
 }
 
 /** Up to `max` bytes of a body, then the rest is dropped unread. */
-async function readCapped(stream: ReadableStream<Uint8Array>, max: number): Promise<string> {
+async function readCapped(stream: ReadableStream<Uint8Array>, max: number): Promise<Buffer> {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -325,7 +337,7 @@ async function readCapped(stream: ReadableStream<Uint8Array>, max: number): Prom
   } finally {
     await reader.cancel().catch(() => undefined);
   }
-  return Buffer.concat(chunks).subarray(0, max).toString('utf8');
+  return Buffer.concat(chunks).subarray(0, max);
 }
 
 /** Why a destination was refused, in words a tenant or partner can act on. */

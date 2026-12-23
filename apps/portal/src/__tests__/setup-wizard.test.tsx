@@ -5,6 +5,8 @@
  *
  *   - each step saves through the existing routes, in an order that keeps
  *     the wizard resumable (the start stamp before the program exists);
+ *   - the logo is required, is offered from the brand's own site, and is
+ *     asked of a brand that got past that point before it was;
  *   - two-tier commission starts on at 10%, and the worked example shows
  *     the partner's commission, the recruiter's share and the brand's total;
  *   - a reload resumes after the last saved step;
@@ -33,8 +35,19 @@ interface Program {
   recruiterCommissionPercent: string | null;
   shareOnNetwork: boolean;
   marketplaceDescription: string | null;
+  marketplaceCoverUrl?: string | null;
   createdAt: string;
 }
+
+/** What GET /admin/site-images answers: base64 files, or null. */
+interface SiteFile {
+  contentType: string;
+  data: string;
+}
+
+let logoUrl: string | null;
+let site: { logo: SiteFile | null; cover: SiteFile | null } | 'fails';
+let siteReads: string[];
 
 let wizard: { available: boolean; redirect: boolean; required?: boolean; completedAt: string | null; exitedAt: string | null; step: number; programId: string | null; hints: { percent: string; fixed: string } };
 let onboarding: { networkConnected: boolean; networkListingSkipped: boolean; trackingInstalled: boolean; approvalStatus: 'pending' | 'approved' };
@@ -71,6 +84,9 @@ beforeEach(() => {
   wizard = { available: true, redirect: true, completedAt: null, exitedAt: null, step: 0, programId: null, hints: { percent: 'Most SaaS programs pay 20–30%.', fixed: 'Flat hint.' } };
   onboarding = { networkConnected: false, networkListingSkipped: false, trackingInstalled: false, approvalStatus: 'pending' };
   programs = [];
+  logoUrl = 'https://cdn.test/logo.png';
+  site = { logo: null, cover: null };
+  siteReads = [];
   stripeApp = false;
   billing = {
     mode: 'revshare',
@@ -89,13 +105,23 @@ beforeEach(() => {
     const url = new URL(String(input), 'http://localhost');
     const path = url.pathname.replace(/^\/api/, '');
     const method = init?.method ?? 'GET';
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    // An upload's body is the file itself.
+    const body = init?.body instanceof Blob ? `${init.body.type} ${init.body.size}` : init?.body ? JSON.parse(String(init.body)) : undefined;
     if (method !== 'GET') writes.push([`${method} ${path}`, body]);
 
-    if (path === '/config/program') return json(200, { programName: 'Acme', defaultCurrency: 'USD', whiteLabel: false, routerUrl: null });
+    if (path === '/config/program') return json(200, { programName: 'Acme', logoUrl, defaultCurrency: 'USD', whiteLabel: false, routerUrl: null });
+    if (path === '/admin/site-images') {
+      siteReads.push(url.search);
+      return site === 'fails' ? json(429, { error: 'too_many_lookups' }) : json(200, site);
+    }
+    if (path === '/uploads/logo' && method === 'POST') {
+      logoUrl = 'https://cdn.test/new-logo.png';
+      return json(200, { logoUrl });
+    }
+    if (path === '/uploads/program-cover' && method === 'POST') return json(200, { url: 'https://cdn.test/new-cover.png' });
     if (path === '/branding') return json(200, { tenantSlug: 'acme' });
     if (path === '/admin/onboarding-status') {
-      return json(200, { ...onboarding, campaignCount: programs.length, complete: false, wizard: { ...wizard, programId: programs[0]?.id ?? null } });
+      return json(200, { ...onboarding, logoSet: !!logoUrl, campaignCount: programs.length, complete: false, wizard: { ...wizard, programId: programs[0]?.id ?? null } });
     }
     if (path === '/config/onboarding' && method === 'POST') {
       if (typeof body.wizardStep === 'number') wizard.step = Math.max(wizard.step, body.wizardStep);
@@ -167,6 +193,7 @@ const next = (name = 'Continue') => fireEvent.click(screen.getByRole('button', {
 const heading = (name: string) => screen.findByRole('heading', { name });
 const sent = (key: string) => writes.filter(([k]) => k === key).map(([, b]) => b);
 const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+const upload = (label: string, file: File) => fireEvent.change(screen.getByLabelText(label), { target: { files: [file] } });
 const example = () => within(screen.getByTestId('commission-example'));
 
 describe('commissionExample', () => {
@@ -180,6 +207,7 @@ describe('commissionExample', () => {
 
 describe('setup wizard', () => {
   it('walks a new brand from program to dashboard on Revshare, with no card', async () => {
+    logoUrl = null;
     renderWizard();
 
     // 1. Program
@@ -191,8 +219,17 @@ describe('setup wizard', () => {
     type('Product URL', 'https://acme.test');
     next();
 
-    // 2. Commission: two-tier on at 10%, and the brand's total says so.
+    // 2. Logo: nothing on the site, so the brand's own.
+    await heading('Logo');
+    expect(await screen.findByText('We couldn’t find one on acme.test. Upload a PNG, JPEG or WebP, up to 2 MB.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(true);
+    upload('Upload: Logo', new File(['logo'], 'logo.png', { type: 'image/png' }));
+    expect(((await screen.findByAltText('Logo preview')) as HTMLImageElement).src).toBe('data:image/png;base64,bG9nbw==');
+    next();
+
+    // 3. Commission: two-tier on at 10%, and the brand's total says so.
     await heading('Commission');
+    expect(sent('POST /uploads/logo')).toEqual(['image/png 4']);
     // The start stamp went first, then the program, private and on the default rule.
     expect(writes.slice(0, 2)).toEqual([
       ['POST /config/onboarding', { wizardStep: 1, wizardStarted: true }],
@@ -227,7 +264,7 @@ describe('setup wizard', () => {
     fireEvent.change(screen.getByLabelText('Attribution window'), { target: { value: '90' } });
     next();
 
-    // 4. Plan (this brand isn't on the Network: no marketplace step)
+    // 5. Plan (this brand isn't on the Network: no marketplace step)
     await heading('Plan');
     expect(sent('PATCH /programs/p1')[0]).toEqual({
       commissionRule: [{ trigger: 'every', type: 'percent', value: 25, recurring: true }],
@@ -242,7 +279,7 @@ describe('setup wizard', () => {
     expect(screen.getByText('No card now. You’ll add one before your first partner joins.')).toBeTruthy();
     next();
 
-    // 5. Tracking, last
+    // 6. Tracking, last
     await heading('Tracking');
     expect(sent('POST /billing/plan')).toEqual([{ plan: 'revshare' }]);
     expect(screen.getByLabelText('Tracking script tag').textContent).toBe(
@@ -261,6 +298,7 @@ describe('setup wizard', () => {
     await heading('You’re set up');
     expect(sent('POST /billing/plan')).toEqual([{ plan: 'revshare' }]);
     expect(sent('POST /billing/checkout')).toEqual([]);
+    expect(screen.getByText('Logo added')).toBeTruthy();
     expect(screen.getByText('25% on every payment')).toBeTruthy();
     expect(screen.getByText('10% of a recruit’s commissions')).toBeTruthy();
     expect(screen.getByText('Not verified yet')).toBeTruthy();
@@ -286,13 +324,107 @@ describe('setup wizard', () => {
     expect((screen.getByLabelText('Recruiter commission') as HTMLInputElement).checked).toBe(false);
     expect(example().queryByText('Recruiter’s share')).toBeNull();
     next('Back');
+    await heading('Logo');
+    next('Back');
     await heading('Your program');
     expect((screen.getByLabelText('Product URL') as HTMLInputElement).value).toBe('https://acme.test');
     next();
+    // The logo it has is kept: the site isn't read, and nothing is uploaded.
+    await heading('Logo');
+    expect((screen.getByAltText('Logo preview') as HTMLImageElement).src).toBe('https://cdn.test/logo.png');
+    next();
     await heading('Commission');
+    expect(siteReads).toEqual([]);
+    expect(sent('POST /uploads/logo')).toEqual([]);
     // An existing program is edited, never created twice.
     expect(sent('POST /programs')).toEqual([]);
     expect(sent('PATCH /programs/p1')).toEqual([{ name: 'Acme partner program', destinationUrl: 'https://acme.test' }]);
+  });
+
+  it('offers the logo and cover from the brand’s site, and saves both on Continue', async () => {
+    programs = [existingProgram()];
+    wizard.step = 1;
+    logoUrl = null;
+    onboarding.networkConnected = true;
+    site = { logo: { contentType: 'image/png', data: btoa('site logo') }, cover: { contentType: 'image/jpeg', data: btoa('site cover') } };
+    renderWizard();
+    await heading('Logo and cover image');
+    expect(await screen.findByText('From acme.test. Not right? Upload another.')).toBeTruthy();
+    expect((screen.getByAltText('Logo preview') as HTMLImageElement).src).toBe(`data:image/png;base64,${btoa('site logo')}`);
+    expect((screen.getByAltText('Cover image (optional) preview') as HTMLImageElement).src).toBe(`data:image/jpeg;base64,${btoa('site cover')}`);
+    expect(siteReads).toEqual(['?programId=p1']);
+    expect(writes).toEqual([]);
+    next();
+    await heading('Commission');
+    // The logo is last: it is what marks the step done.
+    expect(writes).toEqual([
+      ['POST /uploads/program-cover', 'image/jpeg 10'],
+      ['PATCH /programs/p1', { marketplaceCoverUrl: 'https://cdn.test/new-cover.png' }],
+      ['POST /uploads/logo', 'image/png 9'],
+    ]);
+
+    // Back on the step, what was saved is shown, and the cover can go.
+    next('Back');
+    await heading('Logo and cover image');
+    expect((screen.getByAltText('Logo preview') as HTMLImageElement).src).toBe('https://cdn.test/new-logo.png');
+    expect((screen.getByAltText('Cover image (optional) preview') as HTMLImageElement).src).toBe('https://cdn.test/new-cover.png');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    expect(screen.getByText('Without one, your marketplace card gets a banner in your logo’s colors.')).toBeTruthy();
+    next();
+    await heading('Commission');
+    expect(writes.slice(3)).toEqual([['PATCH /programs/p1', { marketplaceCoverUrl: null }]]);
+    expect(siteReads).toHaveLength(1);
+  });
+
+  it('the brand’s own pick wins over the site’s, a declined cover stays off, and a bad file is refused', async () => {
+    programs = [existingProgram()];
+    wizard.step = 1;
+    logoUrl = null;
+    onboarding.networkConnected = true;
+    site = { logo: { contentType: 'image/png', data: btoa('site logo') }, cover: { contentType: 'image/jpeg', data: btoa('site cover') } };
+    renderWizard();
+    await screen.findByAltText('Logo preview');
+    upload('Upload: Logo', new File(['<svg/>'], 'logo.svg', { type: 'image/svg+xml' }));
+    expect(await screen.findByText('Use a PNG, JPEG or WebP image.')).toBeTruthy();
+    upload('Upload: Logo', new File([new Uint8Array(2 * 1024 * 1024 + 1)], 'big.png', { type: 'image/png' }));
+    expect(await screen.findByText('That image is over 2 MB.')).toBeTruthy();
+    upload('Upload: Logo', new File(['mine'], 'mine.webp', { type: 'image/webp' }));
+    await waitFor(() => expect((screen.getByAltText('Logo preview') as HTMLImageElement).src).toBe(`data:image/webp;base64,${btoa('mine')}`));
+    expect(screen.queryByText('That image is over 2 MB.')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    next();
+    await heading('Commission');
+    expect(writes).toEqual([['POST /uploads/logo', 'image/webp 4']]);
+  });
+
+  it('a lookup that fails just leaves the upload', async () => {
+    programs = [existingProgram()];
+    wizard.step = 1;
+    logoUrl = null;
+    site = 'fails';
+    renderWizard();
+    await heading('Logo');
+    expect(await screen.findByText(/^We couldn’t find one on acme\.test/)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('a brand past every other step is asked for its logo alone, then goes back to waiting', async () => {
+    programs = [existingProgram()];
+    wizard = { ...wizard, step: 5, completedAt: 'earlier', required: true };
+    onboarding.trackingInstalled = true;
+    billing = { ...billing, plan: 'revshare' };
+    logoUrl = null;
+    renderWizard();
+    await heading('Logo');
+    expect(screen.queryByRole('button', { name: 'Finish later' })).toBeNull();
+    upload('Upload: Logo', new File(['logo'], 'logo.png', { type: 'image/png' }));
+    await screen.findByAltText('Logo preview');
+    wizard = { ...wizard, required: false, available: false, redirect: false };
+    next();
+    await heading('You’re set up');
+    expect(screen.getByText('In review. We’ll email you when your brand is approved.')).toBeTruthy();
+    expect(writes).toEqual([['POST /uploads/logo', 'image/png 4']]);
   });
 
   it('leaves custom rules from the Programs page alone', async () => {
@@ -403,7 +535,7 @@ describe('setup wizard', () => {
     expect(sent('POST /config/onboarding')).toContainEqual({ wizardStep: 4 });
     // Subscribed: the plan is no longer the wizard's to change.
     const rows = screen.getAllByRole('button', { name: 'Edit' });
-    expect(rows).toHaveLength(4);
+    expect(rows).toHaveLength(5);
   }, 10_000);
 
   it('a brand already subscribed sees its plan, not the picker', async () => {
