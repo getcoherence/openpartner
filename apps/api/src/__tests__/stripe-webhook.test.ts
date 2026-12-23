@@ -3059,6 +3059,50 @@ describe.skipIf(skipIntegration)('round-6: a reversal that beats finalization', 
     expect((payout!.metadata as { lastError?: string }).lastError).toContain('reversed_before_finalize');
   });
 
+  it('a PARTIAL reversal in that gap is recorded too, not acknowledged and lost', async () => {
+    // Stripe sends `transfer.reversed` for a partial reversal as well. The
+    // executor's first attempt finalizes from the create response, which
+    // predates it, so nothing else would ever notice.
+    const { payoutId } = await seedPostedPayout(0);
+    const event = reversalEvent(payoutId, 'tr_partial_early', '0');
+    Object.assign(event.data.object, { reversed: false, amount_reversed: 1000 });
+    const res = await postWebhook(event);
+    expect(res.status).toBe(200);
+    expect(res.body.connect).toBe('transfer_reversed_before_finalize');
+
+    const payout = await db(TABLES.Payout).where({ id: payoutId }).first();
+    expect(payout!.status).toBe('failed');
+    expect(payout!.stripeTransferId).toBe('tr_partial_early');
+    expect((payout!.metadata as { reversal?: unknown }).reversal).toEqual({
+      transferId: 'tr_partial_early',
+      transferAmountMinor: 5000,
+      amountReversedMinor: 1000,
+    });
+  });
+
+  it('does not adopt a transfer that is not the one the intent froze', async () => {
+    // Another transfer in the payout's group (a duplicate, one made by
+    // hand) being reversed must not become the payout's recorded transfer
+    // while the real one is still on its way.
+    const { payoutId } = await seedPostedPayout(0);
+    await db(TABLES.Payout).where({ id: payoutId }).update({
+      metadata: db.raw(`"metadata" || ?::jsonb`, [JSON.stringify({ amountMinor: 5000, destinationAccountId: 'acct_real' })]),
+    });
+    const wrongAmount = reversalEvent(payoutId, 'tr_other_amount', '0');
+    Object.assign(wrongAmount.data.object, { amount: 100, destination: 'acct_real' });
+    const wrongDestination = reversalEvent(payoutId, 'tr_other_dest', '0');
+    Object.assign(wrongDestination.data.object, { destination: 'acct_someone_else' });
+    for (const event of [wrongAmount, wrongDestination]) {
+      const res = await postWebhook(event);
+      expect(res.status).toBe(200);
+      expect(res.body.connect).toBe('transfer_reversed_unmatched');
+    }
+    const payout = await db(TABLES.Payout).where({ id: payoutId }).first();
+    expect(payout!.status).toBe('pending');
+    expect(payout!.stripeTransferId).toBeNull();
+    expect((payout!.metadata as { transferState?: string }).transferState).toBe('posted');
+  });
+
   it('does not touch a payout on a DIFFERENT key generation', async () => {
     // A reversal of a superseded attempt must not fail the live one.
     const { payoutId } = await seedPostedPayout(1);
@@ -3161,6 +3205,107 @@ describe.skipIf(skipIntegration)('round-9: reversal activity on a duplicate_revi
       reversedTransferIds?: string[];
     };
   }
+
+  // ---- A reversal of the transfer a payout recorded ----------------------
+
+  async function seedPaidPayout(transferId: string) {
+    const partnerId = ulid();
+    await db(TABLES.Partner).insert({
+      id: partnerId,
+      tenantId: DEFAULT_TENANT_ID,
+      name: 'Paid partner',
+      email: `paid-${partnerId}@example.com`,
+      stripeConnectAccountId: `acct_${partnerId.slice(0, 10)}`,
+    });
+    const payoutId = ulid();
+    await db(TABLES.Payout).insert({
+      id: payoutId,
+      tenantId: DEFAULT_TENANT_ID,
+      partnerId,
+      amount: '50.00',
+      currency: 'USD',
+      status: 'paid',
+      method: 'stripe_connect',
+      stripeTransferId: transferId,
+      completedAt: new Date('2026-01-01T00:00:00Z'),
+      metadata: { transferState: 'confirmed', keyGeneration: 0, amountMinor: 5000 },
+    });
+    return payoutId;
+  }
+
+  async function paidPayout(payoutId: string) {
+    const payout = await db(TABLES.Payout).where({ id: payoutId }).first();
+    return payout as {
+      status: string;
+      completedAt: Date | null;
+      metadata: { reversal?: { transferId: string; transferAmountMinor: number; amountReversedMinor: number } };
+    };
+  }
+
+  it('a full reversal fails the payout and records how much came back', async () => {
+    const transferId = `tr_${ulid()}`;
+    const payoutId = await seedPaidPayout(transferId);
+    const res = await postWebhook(transferEvent(payoutId, transferId));
+    expect(res.body.connect).toBe('transfer_reversed');
+    const payout = await paidPayout(payoutId);
+    expect(payout.status).toBe('failed');
+    expect(payout.metadata.reversal).toEqual({ transferId, transferAmountMinor: 5000, amountReversedMinor: 5000 });
+  });
+
+  it('a stale transfer.updated cannot turn a reversed payout back into paid', async () => {
+    // The snapshot was taken before the reversal and delivered after it.
+    const transferId = `tr_${ulid()}`;
+    const payoutId = await seedPaidPayout(transferId);
+    await postWebhook(transferEvent(payoutId, transferId));
+    const stale = await postWebhook(
+      transferEvent(payoutId, transferId, { type: 'transfer.updated', reversed: false, amountReversed: 0 }),
+    );
+    expect(stale.status).toBe(200);
+    expect(stale.body.connect).toBe('transfer_updated_no_change');
+    const payout = await paidPayout(payoutId);
+    expect(payout.status).toBe('failed');
+    expect(payout.completedAt).toBeNull();
+    expect(payout.metadata.reversal!.amountReversedMinor).toBe(5000);
+  });
+
+  it('an unremarkable transfer.updated leaves a paid payout exactly as it was', async () => {
+    const transferId = `tr_${ulid()}`;
+    const payoutId = await seedPaidPayout(transferId);
+    const res = await postWebhook(
+      transferEvent(payoutId, transferId, { type: 'transfer.updated', reversed: false, amountReversed: 0 }),
+    );
+    expect(res.body.connect).toBe('transfer_updated_no_change');
+    const payout = await paidPayout(payoutId);
+    expect(payout.status).toBe('paid');
+    expect(payout.completedAt!.toISOString()).toBe('2026-01-01T00:00:00.000Z');
+    expect(payout.metadata.reversal).toBeUndefined();
+  });
+
+  it('a partial reversal is recorded, leaves the payout paid, and never shrinks', async () => {
+    const transferId = `tr_${ulid()}`;
+    const payoutId = await seedPaidPayout(transferId);
+    // Stripe sends `transfer.reversed` for a partial reversal as well: the
+    // event type alone must not fail the payout.
+    const partial = await postWebhook(transferEvent(payoutId, transferId, { reversed: false, amountReversed: 2000 }));
+    expect(partial.body.connect).toBe('transfer_partial_reversal_recorded');
+    let payout = await paidPayout(payoutId);
+    expect(payout.status).toBe('paid');
+    expect(payout.metadata.reversal).toEqual({ transferId, transferAmountMinor: 5000, amountReversedMinor: 2000 });
+
+    // An earlier snapshot, delivered late, shows less.
+    await postWebhook(
+      transferEvent(payoutId, transferId, { type: 'transfer.updated', reversed: false, amountReversed: 500 }),
+    );
+    payout = await paidPayout(payoutId);
+    expect(payout.metadata.reversal!.amountReversedMinor).toBe(2000);
+
+    // The rest comes back: now it is a full reversal.
+    const rest = await postWebhook(transferEvent(payoutId, transferId, { reversed: false, amountReversed: 5000 }));
+    expect(rest.body.connect).toBe('transfer_reversed');
+    payout = await paidPayout(payoutId);
+    expect(payout.status).toBe('failed');
+    expect(payout.metadata.reversal!.amountReversedMinor).toBe(5000);
+  });
 
   it('a full reversal is RECORDED on the review, not dropped as unmatched', async () => {
     const payoutId = await seedDuplicateReviewPayout();

@@ -174,6 +174,8 @@ export const TABLES = {
   HostedBillingState: 'HostedBillingState',
   TenantStripeConnection: 'TenantStripeConnection',
   PaypalConnection: 'PaypalConnection',
+  BrandStripeConnection: 'BrandStripeConnection',
+  BrandStripeSandbox: 'BrandStripeSandbox',
   PaypalPayoutBatch: 'PaypalPayoutBatch',
   PaypalSubscription: 'PaypalSubscription',
   PaymentEventLog: 'PaymentEventLog',

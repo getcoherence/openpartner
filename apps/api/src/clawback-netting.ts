@@ -23,8 +23,8 @@
  */
 
 import type { Knex } from 'knex';
-import { TABLES, type CommissionAdjustmentRow, type CommissionRow } from '@openpartner/db';
-import { majorToCents } from './stripe-amounts.js';
+import { TABLES, type CommissionAdjustmentRow, type CommissionRow, type PayoutRow } from '@openpartner/db';
+import { majorToCents, toStripeMinor } from './stripe-amounts.js';
 
 // Amounts here are integer hundredths of the major unit ("cents"), the
 // storage precision of Commission.amount and CommissionAdjustment.amount,
@@ -37,6 +37,74 @@ export interface ClawbackNetting {
   adjustmentIds: string[];
   /** What they deduct, as a positive amount in hundredths. */
   clawbackCents: number;
+}
+
+/** `Payout.metadata.reversal`: how much of a direct-Connect payout's
+ *  transfer Stripe has reported reversed (routes/stripe-webhook.ts), in
+ *  Stripe's integer form for the currency. */
+export interface PayoutReversalMeta {
+  transferId: string;
+  transferAmountMinor: number;
+  amountReversedMinor: number;
+}
+
+/** What a payout still leaves with the partner, as an exact fraction
+ *  `held / of` in Stripe's integer form. `of` is 0 when nothing is held and
+ *  no amounts are known. */
+export interface PayoutHeld {
+  held: number;
+  of: number;
+}
+
+/**
+ * How much of a payout the partner still holds.
+ *
+ * A reversed transfer is money the partner gave back. The funded rail
+ * writes that as `transfer_reversed` adjustments and a `PayoutReversal`
+ * ledger; the direct rail keeps the reversed amount in `metadata.reversal`
+ * and marks a fully reversed payout `failed`. Both leave the commissions
+ * `paid` until an operator decides what the reversal meant, and until then
+ * a clawback must not be taken from money that is no longer there.
+ *
+ * Recorded amounts decide wherever there are any. A payout that is
+ * `failed` or `reversed` with none recorded holds nothing: that is what
+ * those statuses meant before amounts were kept, and the cautious reading
+ * for the partner. (Before amounts were kept, a partial `transfer.reversed`
+ * also failed the payout. Such a payout reads as nothing held until a later
+ * event for its transfer records the real figure.)
+ *
+ * A partial reversal isn't tied to particular commissions, so it is spread
+ * evenly: half the transfer back means half of each commission is held.
+ */
+export function payoutHeld(
+  payout: Pick<PayoutRow, 'status' | 'amount' | 'currency' | 'metadata' | 'stripeTransferId'>,
+  ledgerReversedMinor: number,
+): PayoutHeld {
+  const meta = (payout.metadata ?? {}) as { reversal?: Partial<PayoutReversalMeta>; amountMinor?: number };
+  // A reversal recorded for a transfer the payout has since moved off (an
+  // operator re-armed it and a later attempt paid) is not about this money.
+  const recorded = meta.reversal?.transferId === payout.stripeTransferId ? meta.reversal : undefined;
+  const reversedMinor = Math.max(Math.trunc(Number(recorded?.amountReversedMinor ?? 0)), Math.trunc(ledgerReversedMinor));
+  const totalMinor = Math.trunc(
+    Number(recorded?.transferAmountMinor ?? 0) ||
+      Number(meta.amountMinor ?? 0) ||
+      toStripeMinor(payout.amount, payout.currency),
+  );
+  if (reversedMinor > 0) {
+    if (!(totalMinor > 0)) return { held: 0, of: 0 };
+    return { held: Math.max(0, totalMinor - reversedMinor), of: totalMinor };
+  }
+  if (payout.status === 'failed' || payout.status === 'reversed') return { held: 0, of: 0 };
+  return { held: 1, of: 1 };
+}
+
+/** `⌊cents × held / of⌋`, in integers: a float share loses a unit on exact
+ *  fits (1 − 80/100 is 0.19999…), and a clawback that should just fit
+ *  would never be netted. */
+export function heldCents(cents: number, share: PayoutHeld): number {
+  if (!(share.of > 0) || share.held <= 0) return 0;
+  if (share.held >= share.of) return cents;
+  return Number((BigInt(Math.trunc(cents)) * BigInt(share.held)) / BigInt(share.of));
 }
 
 export const NO_NETTING: ClawbackNetting = { adjustmentIds: [], clawbackCents: 0 };
@@ -71,14 +139,16 @@ export function nettingPayloadFields(
  * netted now. Run inside the planner's transaction.
  *
  * Each clawback is capped by what the partner still holds from its
- * commission: the amount, less every other adjustment on it (a reversed
+ * commission: the share of the amount its payout still leaves with them
+ * (`payoutHeld`), less every other adjustment on it (a reversed
  * transfer, or clawbacks already netted). A full transfer reversal writes
  * `transfer_reversed` for the whole amount, which leaves nothing to take,
  * so a clawback recorded before that reversal is left alone rather than
  * recovered a second time. Clawbacks are taken whole, oldest first, while
  * they fit.
  *
- * Locks the clawbacks' commissions before reading their adjustments.
+ * Locks the commissions' payouts, then the commissions, before reading
+ * their adjustments.
  * `applyRefund` and the funding reversal handler take the same lock before
  * they write one, so neither can land between the cap and the stamp.
  */
@@ -96,15 +166,46 @@ export async function outstandingClawbacks(
     .where('a.reason', 'refund_clawback')
     .whereNull('a.appliedPayoutId')
     .whereRaw('upper(a."currency") = upper(?)', [currency])
-    .select('a.commissionId')) as Array<{ commissionId: string }>;
+    .select('a.commissionId', 'c.payoutId')) as Array<{ commissionId: string; payoutId: string | null }>;
   if (candidates.length === 0) return NO_NETTING;
+
+  // Payouts before commissions: the reversal handlers and the executor's
+  // recovery paths lock a payout and then its commissions, and taking them
+  // the other way round here could deadlock against one.
+  const lockedPayoutIds = [...new Set(candidates.map((r) => r.payoutId).filter((id): id is string => !!id))].sort();
+  if (lockedPayoutIds.length > 0) {
+    await trx<PayoutRow>(TABLES.Payout).whereIn('id', lockedPayoutIds).where({ tenantId }).orderBy('id').forUpdate().select('id');
+  }
 
   const commissionIds = [...new Set(candidates.map((r) => r.commissionId))].sort();
   const commissions = (await trx<CommissionRow>(TABLES.Commission)
     .whereIn('id', commissionIds)
     .orderBy('id')
     .forUpdate()
-    .select('id', 'amount', 'status')) as Array<Pick<CommissionRow, 'id' | 'amount' | 'status'>>;
+    .select('id', 'amount', 'status', 'payoutId')) as Array<
+    Pick<CommissionRow, 'id' | 'amount' | 'status' | 'payoutId'>
+  >;
+
+  // What each commission's payout still leaves with the partner. Those
+  // payouts were locked above, so a reversal being recorded on one right
+  // now is either seen here or waits for this run.
+  const payoutIds = [...new Set(commissions.map((c) => c.payoutId).filter((id): id is string => !!id))].sort();
+  const heldShare = new Map<string, PayoutHeld>();
+  if (payoutIds.length > 0) {
+    const payouts = (await trx<PayoutRow>(TABLES.Payout)
+      .whereIn('id', payoutIds)
+      .where({ tenantId })
+      .select('id', 'status', 'amount', 'currency', 'metadata', 'stripeTransferId')) as Array<
+      Pick<PayoutRow, 'id' | 'status' | 'amount' | 'currency' | 'metadata' | 'stripeTransferId'>
+    >;
+    const ledger = (await trx(TABLES.PayoutReversal)
+      .whereIn('payoutId', payoutIds)
+      .groupBy('payoutId')
+      .select('payoutId')
+      .sum({ total: 'amountMinor' })) as unknown as Array<{ payoutId: string; total: string | null }>;
+    const ledgerMinor = new Map(ledger.map((r) => [r.payoutId, Number(r.total ?? 0)]));
+    for (const p of payouts) heldShare.set(p.id, payoutHeld(p, ledgerMinor.get(p.id) ?? 0));
+  }
 
   // Re-read under the lock: everything written before it is visible now.
   const adjustments = (await trx<CommissionAdjustmentRow>(TABLES.CommissionAdjustment)
@@ -129,7 +230,12 @@ export async function outstandingClawbacks(
       );
       continue;
     }
-    let holdsCents = majorToCents(commission.amount) + mine.filter((a) => !isOpen(a)).reduce((s, a) => s + majorToCents(a.amount), 0);
+    // A payout the ledger doesn't know (an imported or hand-entered id)
+    // is taken as held in full, as before.
+    const share = (commission.payoutId ? heldShare.get(commission.payoutId) : undefined) ?? { held: 1, of: 1 };
+    let holdsCents =
+      heldCents(majorToCents(commission.amount), share) +
+      mine.filter((a) => !isOpen(a)).reduce((s, a) => s + majorToCents(a.amount), 0);
     for (const a of open) {
       const takeCents = -majorToCents(a.amount);
       if (takeCents > holdsCents) {

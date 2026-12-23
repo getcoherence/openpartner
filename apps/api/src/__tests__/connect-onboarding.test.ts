@@ -14,6 +14,7 @@ import { db } from '../db.js';
 import { createApp } from '../app.js';
 import { createApiKeyRow } from '../auth.js';
 import { setConfig } from '../config.js';
+import { connectAccountReady } from '../payout-method.js';
 import { CONNECT_DEFAULTS, CONNECT_SETTINGS_KEY, readConnectSettings, saveConnectSettings } from '../connect-settings.js';
 
 const ADMIN_KEY = 'op_test_connect_onboarding_0123456789';
@@ -60,6 +61,18 @@ afterAll(async () => {
     await db(TABLES.Tenant).where({ id: otherTenantId }).del();
   }
   await db.destroy();
+});
+
+describe('connectAccountReady', () => {
+  it('readiness counts only for the account it describes', () => {
+    const ready = { payoutsEnabled: true };
+    expect(connectAccountReady({ stripeConnectAccountId: null, metadata: { stripe: ready } })).toBe(false);
+    expect(connectAccountReady({ stripeConnectAccountId: 'acct_a', metadata: {} })).toBe(false);
+    // Rows written before the account id was recorded keep working.
+    expect(connectAccountReady({ stripeConnectAccountId: 'acct_a', metadata: { stripe: ready } })).toBe(true);
+    expect(connectAccountReady({ stripeConnectAccountId: 'acct_a', metadata: { stripe: { ...ready, accountId: 'acct_a' } } })).toBe(true);
+    expect(connectAccountReady({ stripeConnectAccountId: 'acct_b', metadata: { stripe: { ...ready, accountId: 'acct_a' } } })).toBe(false);
+  });
 });
 
 describe.skipIf(skipIntegration)('configurable Connect onboarding', () => {
@@ -230,6 +243,41 @@ describe.skipIf(skipIntegration)('configurable Connect onboarding', () => {
     expect((await db(TABLES.Partner).where({ id: partnerId }).first()).stripeConnectAccountId).toBe('acct_onboarding_test');
     await request(app).post(`/partners/${partnerId}/connect/start`).set(admin).send(body).expect(200);
     expect(stripeApi.accounts.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('a newly linked account starts not ready, whatever an earlier account had earned', async () => {
+    // Readiness is stored beside the account id. Left over from an account
+    // that has since been unlinked, it would let the planner transfer to a
+    // new account nobody has onboarded, and Stripe accepts that transfer.
+    await db(TABLES.Partner).where({ id: partnerId }).update({
+      metadata: JSON.stringify({ stripe: { payoutsEnabled: true, chargesEnabled: true, detailsSubmitted: true }, keep: 'me' }),
+    });
+    await request(app).post(`/partners/${partnerId}/connect/start`).set(admin).send(body).expect(200);
+    const partner = await db(TABLES.Partner).where({ id: partnerId }).first();
+    expect(partner.stripeConnectAccountId).toBe('acct_onboarding_test');
+    expect(partner.metadata.stripe).toMatchObject({ accountId: 'acct_onboarding_test', payoutsEnabled: false, detailsSubmitted: false });
+    expect(partner.metadata.keep).toBe('me');
+    expect(connectAccountReady(partner)).toBe(false);
+    await db(TABLES.Partner).where({ id: partnerId }).update({ metadata: JSON.stringify({}) });
+  });
+
+  it('a slower concurrent start does not reset readiness the first has earned', async () => {
+    // Both starts read the partner unlinked. Stripe's idempotency key hands
+    // both the same account. The first links it and onboarding completes
+    // before the second gets its answer.
+    stripeApi.accounts.create.mockImplementationOnce(async () => {
+      await db(TABLES.Partner).where({ id: partnerId }).update({
+        stripeConnectAccountId: 'acct_onboarding_test',
+        metadata: JSON.stringify({ stripe: { accountId: 'acct_onboarding_test', payoutsEnabled: true, eventCreated: 1 } }),
+      });
+      return { id: 'acct_onboarding_test' };
+    });
+    await request(app).post(`/partners/${partnerId}/connect/start`).set(admin).send(body).expect(200);
+    const partner = await db(TABLES.Partner).where({ id: partnerId }).first();
+    expect(partner.metadata.stripe).toMatchObject({ payoutsEnabled: true, eventCreated: 1 });
+    expect(connectAccountReady(partner)).toBe(true);
+    expect(stripeApi.accountLinks.create.mock.calls[0]![0].account).toBe('acct_onboarding_test');
+    await db(TABLES.Partner).where({ id: partnerId }).update({ metadata: JSON.stringify({}) });
   });
 
   it('leaves the partner unlinked if account creation fails', async () => {

@@ -125,4 +125,4 @@ export async function markTrackingTestPassed(db: Knex, tenantId: string, at: Dat
 }
 
 export const TRACKING_NOT_VERIFIED_DETAIL =
-  'Partners can join once your tracking is verified. Install the tracking script, then send a test click from Tracking health.';
+  'Partners can join once your tracking is verified. Send a test click from Tracking health and link it to a customer, with the tracking script, a Stripe checkout or a conversion call.';

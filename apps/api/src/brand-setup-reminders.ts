@@ -37,7 +37,7 @@ import {
 } from '@openpartner/db';
 import { getMailer } from './mailer.js';
 import { brandSetupReminderEmail } from './email-templates.js';
-import { brandSetupFor } from './brand-setup.js';
+import { brandSetupFor, type BrandSetup } from './brand-setup.js';
 import { isOptedOut, unsubscribeUrl } from './email-optout.js';
 import { getPortalBaseUrl } from './portal-url.js';
 import { resolveBrandName } from './brand-name.js';
@@ -177,7 +177,7 @@ export async function runBrandSetupReminders(
   if (dryRun) return result;
 
   for (const c of eligible) {
-    const ok = await claimAndSend(db, c, setups.get(c.tenantId)!.missing, null, now);
+    const ok = await claimAndSend(db, c, setups.get(c.tenantId)!, null, now);
     if (ok === 'sent') result.sent += 1;
     else if (ok === 'failed') result.failed += 1;
   }
@@ -209,7 +209,7 @@ export async function remindBrandNow(db: Knex, tenantId: string, operatorEmail: 
   if (await isOptedOut(db, c.adminEmail, 'brand_setup')) return { ok: false, error: 'opted_out' };
   const setup = (await brandSetupFor(db, [tenantId])).get(tenantId);
   if (!setup || setup.complete) return { ok: false, error: 'setup_complete' };
-  const outcome = await claimAndSend(db, c, setup.missing, operatorEmail, new Date());
+  const outcome = await claimAndSend(db, c, setup, operatorEmail, new Date());
   if (outcome === 'sent') return { ok: true, step: c.sentCount + 1, to: c.adminEmail };
   // 'raced': a concurrent sweep sent this step a moment ago — same outcome
   // for the brand, so report it as sent.
@@ -220,7 +220,7 @@ export async function remindBrandNow(db: Knex, tenantId: string, operatorEmail: 
 async function claimAndSend(
   db: Knex,
   c: Candidate,
-  missing: string[],
+  setup: BrandSetup,
   operatorEmail: string | null,
   now: Date,
 ): Promise<'sent' | 'raced' | 'failed'> {
@@ -247,11 +247,12 @@ async function claimAndSend(
     const tmpl = brandSetupReminderEmail({
       adminName: c.adminName,
       brandName,
-      missing,
+      missing: setup.missing,
       step,
       dashboardUrl: `${getPortalBaseUrl({ slug: c.slug, customDomain: c.customDomain })}/`,
       unsubscribeUrl: unsub,
       pendingReview: c.approvalStatus === 'pending',
+      trackingOpen: setup.steps.some((s) => s.key === 'tracking' && !s.done),
     });
     await getMailer().send(
       { db, tenantId: DEFAULT_TENANT_ID },

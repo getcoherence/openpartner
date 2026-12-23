@@ -4,6 +4,7 @@ import { Link, useNavigate } from 'react-router';
 import { Circle, Globe, HelpCircle } from 'lucide-react';
 import { Button, Card, EmptyState, ErrorBanner, Input, Label, Page, Select } from '../../ui.js';
 import { theme } from '../../theme.js';
+import { plainDescription } from '../../lib/description.js';
 import { ApiError, creatorApi, creatorPath, inPromoteArea } from './creator-api.js';
 import {
   formatCustomerReward,
@@ -518,9 +519,9 @@ function OfferingDiscoverCard({ offering: o }: { offering: OfferingListItem }) {
             marginBottom: 12,
             textDecoration: 'none',
           }}
-          title={o.description}
+          title={plainDescription(o.description)}
         >
-          {o.description}
+          {plainDescription(o.description)}
         </Link>
       )}
 

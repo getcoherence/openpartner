@@ -45,6 +45,7 @@ import { sendOpsEmail } from './platform-ops-mail.js';
 import { opsScreeningReviewEmail } from './email-templates.js';
 import { getPortalBaseUrl } from './portal-url.js';
 import { resolvePayoutMethod } from './payout-method.js';
+import { brandStripeOffered, partnerOnBrandRail, payingBrandStripe } from './brand-stripe.js';
 
 export const CSL_SEARCH_URL = 'https://data.trade.gov/consolidated_screening_list/v1/search';
 
@@ -764,11 +765,14 @@ export async function listHeldPartners(db: Knex, opts: { tenantId?: string } = {
     const partners = (await db<PartnerRow>(TABLES.Partner)
       .where({ tenantId })
       .whereIn('id', [...partnerIds])
-      .select('id', 'name', 'email', 'stripeConnectAccountId')) as Array<
-      Pick<PartnerRow, 'id' | 'name' | 'email' | 'stripeConnectAccountId'>
+      .select('id', 'name', 'email', 'stripeConnectAccountId', 'metadata')) as Array<
+      Pick<PartnerRow, 'id' | 'name' | 'email' | 'stripeConnectAccountId' | 'metadata'>
     >;
     const holds = await partnerPayoutHolds(db, tenantId, partners);
     if (holds.size === 0) continue;
+    // The planner's own rule (payouts.ts): under a brand's Stripe account a
+    // partner it can't pay there is paid manually, so the hold only warns.
+    const brand = (await brandStripeOffered()) ? await payingBrandStripe(db, tenantId) : null;
     const tenant = await db<TenantRow>(TABLES.Tenant).where({ id: tenantId }).first(['payoutRailPreference']);
     const rail: PayoutRailPreference = tenant?.payoutRailPreference ?? 'auto';
     for (const p of partners) {
@@ -781,7 +785,7 @@ export async function listHeldPartners(db: Knex, opts: { tenantId?: string } = {
         partnerEmail: p.email,
         reason: hold.reason,
         country: hold.country ?? null,
-        effect: resolvePayoutMethod(rail, p) === 'stripe_connect' ? 'held' : 'warning',
+        effect: resolvePayoutMethod(rail, partnerOnBrandRail(p, brand)) === 'stripe_connect' ? 'held' : 'warning',
         owed: owedRows
           .filter((r) => r.tenantId === tenantId && r.partnerId === p.id)
           .map((r) => ({ currency: r.currency, amount: Math.round(Number(r.amount) * 100) / 100 })),

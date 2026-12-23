@@ -3,6 +3,7 @@ import type { PartnerRow, PayoutMethod, PayoutRailPreference } from '@openpartne
 import { stripe, type OpenPartnerMode } from './stripe.js';
 import { fundingEnabled } from './funding/state.js';
 import { getFundingAuthorization } from './funding/reserve.js';
+import { brandStripeOffered, onboardingBrandStripe } from './brand-stripe.js';
 
 /**
  * Which rail a partner's payout goes out on, from the tenant's rail
@@ -24,6 +25,44 @@ export function resolvePayoutMethod(
   if (railPreference === 'manual') return 'manual';
   if (railPreference === 'stripe_connect') return 'stripe_connect';
   return partner.stripeConnectAccountId ? 'stripe_connect' : 'manual';
+}
+
+/** `Partner.metadata.stripe`: what Stripe last said about the partner's
+ *  connected account (routes/stripe-webhook.ts, `account.updated`). */
+export interface PartnerStripeReadiness {
+  /** The account this describes. Absent on rows written before it was
+   *  recorded. */
+  accountId?: string;
+  chargesEnabled?: boolean;
+  payoutsEnabled?: boolean;
+  detailsSubmitted?: boolean;
+  /** `created` of the event it came from, in seconds. */
+  eventCreated?: number;
+  /** The Stripe account this connected account belongs to, when that is a
+   *  brand's own (brand-stripe.ts). Absent = the instance's account. */
+  sourceAccountId?: string;
+  /** Accounts this partner had before, oldest first (routes/connect.ts). */
+  retiredAccountIds?: string[];
+  /** The country the partner gave when onboarding under a brand's
+   *  account. */
+  country?: string;
+  updatedAt?: string;
+}
+
+/**
+ * Whether a transfer may go to the partner's connected account: the account
+ * is linked and Stripe has said payouts are enabled on *that* account.
+ *
+ * Stripe accepts a transfer to an account nobody has onboarded, so this is
+ * the only gate. The readiness is tied to the account id because it is
+ * stored beside it, not on it: if the id ever changes, what was true of the
+ * old account says nothing about the new one.
+ */
+export function connectAccountReady(partner: Pick<PartnerRow, 'stripeConnectAccountId' | 'metadata'>): boolean {
+  if (!partner.stripeConnectAccountId) return false;
+  const readiness = (partner.metadata as { stripe?: PartnerStripeReadiness } | null)?.stripe;
+  if (readiness?.payoutsEnabled !== true) return false;
+  return readiness.accountId === undefined || readiness.accountId === partner.stripeConnectAccountId;
 }
 
 /**
@@ -51,7 +90,10 @@ export async function connectPayoutsAvailable(
   railPreference: PayoutRailPreference,
   mode: OpenPartnerMode,
 ): Promise<boolean> {
-  if (!stripe || railPreference === 'manual') return false;
+  if (railPreference === 'manual') return false;
+  // A hosted brand paying from its own Stripe account (brand-stripe.ts).
+  if (mode !== 'selfhost' && (await brandStripeOffered()) && (await onboardingBrandStripe(db, tenantId))) return true;
+  if (!stripe) return false;
   if (!connectNeedsFunding(mode)) return true;
   return fundingEnabled() && (await getFundingAuthorization(db, tenantId)) !== null;
 }

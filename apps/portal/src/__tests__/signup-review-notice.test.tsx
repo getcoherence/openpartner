@@ -42,7 +42,7 @@ describe('signup review notice', () => {
     const page = renderAt('/signup', <SignupPage />);
     const note = page.getByRole('note');
     expect(note.textContent).toBe(
-      'Approval required. New brands are reviewed before going live. You can set up your programs in the meantime.',
+      'Approval required. Create a program and set up tracking, then we approve your brand.',
     );
   });
 

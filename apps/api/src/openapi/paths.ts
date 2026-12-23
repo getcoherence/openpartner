@@ -33,6 +33,8 @@ import * as exportRoutes from '../routes/export.js';
 import * as settings from '../routes/settings.js';
 import * as payouts from '../routes/payouts.js';
 import * as paypal from '../routes/paypal.js';
+import * as brandStripe from '../routes/brand-stripe.js';
+import * as brandStripeSandbox from '../routes/brand-stripe-sandbox.js';
 import * as referrals from '../routes/referrals.js';
 import * as journey from '../routes/journey.js';
 import { EXPORTABLE_TABLES } from '../export.js';
@@ -1339,6 +1341,176 @@ The file's payouts are fixed here: each is stamped with the \`exportId\`, held o
       200: { description: 'Released.', schema: z.object({ released: z.number().int().openapi({ description: 'Payouts released.' }) }) },
     },
     errors: { 404: ['export_not_found'] },
+  });
+
+  // ------------------------------------------------------- Pay with Stripe
+  const brandStripeResponse = { 200: { description: 'The connection as it now stands.', schema: S.BrandStripeStatus } };
+  const brandStripeIntro = 'OpenPartner Cloud only (`404 not_offered` elsewhere, and while the feature is not switched on for the platform).';
+
+  r.operation({
+    method: 'get',
+    path: '/config/brand-stripe',
+    tag: 'Payouts',
+    operationId: 'getBrandStripe',
+    summary: 'Your Stripe account for payouts',
+    description: `Whether Pay with Stripe is available, the Stripe account connected for paying partners, the permissions its key needs and the partner countries it can pay. The key is never returned. ${brandStripeIntro}`,
+    access: { kind: 'admin' },
+    responses: brandStripeResponse,
+  });
+
+  r.operation({
+    method: 'put',
+    path: '/config/brand-stripe',
+    tag: 'Payouts',
+    operationId: 'connectBrandStripe',
+    summary: 'Connect your Stripe account for payouts',
+    description: `Saves a Stripe **restricted** key for your own Stripe account, after Stripe has accepted it. Partners then onboard as connected accounts of your Stripe account, and a Stripe payout is a transfer from your Stripe balance to theirs: the money never passes through OpenPartner. The key is sealed at rest, never returned, never logged and never exported.
+
+The key needs the permissions in \`permissions\`. A full secret key (\`sk_…\`) is refused, and so is a test-mode key in production. Nothing is sent until you confirm money is held back (\`POST /config/brand-stripe/confirm-balance\`).
+
+Saving again replaces the key. A key for a different Stripe account is refused while payouts from the current one are unfinished (\`409 different_account\`), and a Stripe account can back one brand only (\`409 account_in_use\`). Refused while hosted payout funding is set up or has money in motion (\`409 funding_active\`). ${brandStripeIntro}`,
+    access: { kind: 'admin' },
+    body: brandStripe.connectBrandStripeSchema,
+    responses: brandStripeResponse,
+    errors: {
+      404: ['not_offered'],
+      409: ['busy', 'different_account', 'funding_active', 'account_in_use'],
+      422: ['full_key_refused', 'not_a_restricted_key', 'test_key_refused', 'invalid_key', 'missing_permission', 'platform_account_refused'],
+      502: ['stripe_unreachable'],
+    },
+  });
+
+  r.operation({
+    method: 'post',
+    path: '/config/brand-stripe/confirm-balance',
+    tag: 'Payouts',
+    operationId: 'confirmBrandStripeBalance',
+    summary: 'Confirm you hold money back in Stripe',
+    description:
+      'Stripe pays your balance out to your bank every day by default, which leaves nothing to pay partners from. Switch to manual payouts or set a minimum balance in Stripe, then confirm here. Stripe payouts start after this.',
+    access: { kind: 'admin' },
+    responses: brandStripeResponse,
+    errors: { 404: ['not_connected'] },
+  });
+
+  r.operation({
+    method: 'put',
+    path: '/config/brand-stripe/cap',
+    tag: 'Payouts',
+    operationId: 'setBrandStripeCap',
+    summary: 'Set a monthly cap on Stripe payouts',
+    description:
+      'The most OpenPartner sends partners from your Stripe account in one calendar month (UTC), in the account’s default currency. A payout that would pass it is not sent: its commissions stay approved, the run reports it in `heldForCap`, and your admins are emailed once that month. Payouts in other currencies are not capped. `null` removes the cap.',
+    access: { kind: 'admin' },
+    body: brandStripe.brandStripeCapSchema,
+    responses: brandStripeResponse,
+    errors: { 404: ['not_connected'], 422: ['invalid_cap'] },
+  });
+
+  r.operation({
+    method: 'get',
+    path: '/config/brand-stripe/balance',
+    tag: 'Payouts',
+    operationId: 'getBrandStripeBalance',
+    summary: 'Your Stripe balance against planned payouts',
+    description: 'Per currency: what is available in your Stripe balance now, and what payouts already planned from it will take. In Stripe’s integer form (cents for USD).',
+    access: { kind: 'admin' },
+    responses: {
+      200: {
+        description: 'Balances.',
+        schema: z.object({
+          balance: z.array(z.object({ currency: z.string(), availableMinor: z.number().int(), committedMinor: z.number().int() })),
+        }),
+      },
+    },
+    errors: { 404: ['not_connected'], 502: ['stripe_unreachable'] },
+  });
+
+  r.operation({
+    method: 'delete',
+    path: '/config/brand-stripe',
+    tag: 'Payouts',
+    operationId: 'disconnectBrandStripe',
+    summary: 'Disconnect your Stripe account',
+    description:
+      'Deletes the saved key and removes OpenPartner’s webhook endpoints from your account. The account id and dates are kept so past payouts stay readable. Refused while payouts from the account are unfinished or under review (`409 open_payouts`): after this OpenPartner can no longer see them.',
+    access: { kind: 'admin' },
+    responses: brandStripeResponse,
+    errors: { 404: ['not_connected'], 409: ['busy', 'open_payouts'] },
+  });
+
+  // ---------------------------------------------- Pay with Stripe: sandbox
+  const sandboxResponse = { 200: { description: 'The sandbox as it now stands.', schema: S.BrandStripeSandboxStatus } };
+  const sandboxIntro =
+    'The sandbox uses a test-mode key and test money. It never creates a payout, and nothing sent in it counts towards a fee or your monthly cap.';
+
+  r.operation({
+    method: 'get',
+    path: '/config/brand-stripe/sandbox',
+    tag: 'Payouts',
+    operationId: 'getBrandStripeSandbox',
+    summary: 'Your Stripe sandbox for payouts',
+    description: `The test key connected for trying Pay with Stripe, and how far the test has got: webhook endpoints, the test partner account, the test transfer and whether Stripe delivered its event. ${sandboxIntro}`,
+    access: { kind: 'admin' },
+    responses: sandboxResponse,
+  });
+
+  r.operation({
+    method: 'put',
+    path: '/config/brand-stripe/sandbox',
+    tag: 'Payouts',
+    operationId: 'connectBrandStripeSandbox',
+    summary: 'Connect a Stripe test key',
+    description: `Saves a Stripe **test-mode restricted** key (\`rk_test_…\`), after Stripe has accepted it with the same permissions a live key needs. A live key is refused here (\`422 live_key_refused\`). The key is sealed at rest and never returned. ${sandboxIntro} ${brandStripeIntro}`,
+    access: { kind: 'admin' },
+    body: brandStripeSandbox.connectBrandStripeSandboxSchema,
+    responses: sandboxResponse,
+    errors: {
+      404: ['not_offered'],
+      422: ['full_key_refused', 'live_key_refused', 'not_a_restricted_key', 'invalid_key', 'missing_permission'],
+      502: ['stripe_unreachable'],
+    },
+  });
+
+  r.operation({
+    method: 'post',
+    path: '/config/brand-stripe/sandbox/test-account',
+    tag: 'Payouts',
+    operationId: 'startBrandStripeSandboxAccount',
+    summary: 'Set up the test partner account',
+    description:
+      'Creates one test connected account under your Stripe test account, the same kind a partner gets, and returns Stripe’s onboarding link for it. Stripe accepts its test values there. Calling again returns a fresh link for the same account.',
+    access: { kind: 'admin' },
+    body: brandStripeSandbox.brandStripeSandboxAccountSchema,
+    responses: {
+      200: { description: 'Stripe’s onboarding link.', schema: z.object({ url: z.string(), expiresAt: z.number().int() }) },
+    },
+    errors: { 404: ['not_connected'], 422: ['invalid_key', 'stripe_refused'], 502: ['stripe_unreachable'] },
+  });
+
+  r.operation({
+    method: 'post',
+    path: '/config/brand-stripe/sandbox/test-transfer',
+    tag: 'Payouts',
+    operationId: 'sendBrandStripeSandboxTransfer',
+    summary: 'Send a test transfer',
+    description:
+      'Sends one test transfer of 1 unit of your account’s default currency from your Stripe test balance to the test partner account. The amount and the destination are fixed. If Stripe refuses it (no test funds, or the test account is not ready), the answer is still `200` and `testTransfer.error` says why. `transferEventAt` is set once Stripe delivers the transfer’s event.',
+    access: { kind: 'admin' },
+    responses: sandboxResponse,
+    errors: { 404: ['not_connected'], 409: ['no_test_account'], 422: ['invalid_key'], 502: ['stripe_unreachable'] },
+  });
+
+  r.operation({
+    method: 'delete',
+    path: '/config/brand-stripe/sandbox',
+    tag: 'Payouts',
+    operationId: 'disconnectBrandStripeSandbox',
+    summary: 'Disconnect the Stripe test key',
+    description: 'Deletes the test key, removes OpenPartner’s webhook endpoints from your test account and deletes the test partner account where Stripe allows it.',
+    access: { kind: 'admin' },
+    responses: sandboxResponse,
+    errors: { 404: ['not_connected'] },
   });
 
   // ------------------------------------------------------- Pay with PayPal

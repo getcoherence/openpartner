@@ -6,6 +6,7 @@ import { api, ApiError } from '../../api.js';
 import { TenantLink } from '../../tenant-link.js';
 import { Button, Card, EmptyState, ErrorBanner, Input, Label, Page, Select } from '../../ui.js';
 import { theme } from '../../theme.js';
+import { plainDescription } from '../../lib/description.js';
 import {
   groupByBrand,
   summarizeBrandTerms,
@@ -130,7 +131,7 @@ function ProgramCard({ brand, program: o }: { brand: Brand; program: NetworkProg
       <TermsLines terms={[o.terms]} />
       {o.description && (
         <p style={{ fontSize: 14, color: theme.text, margin: '8px 0' }}>
-          {o.description.slice(0, 180)}{o.description.length > 180 ? '…' : ''}
+          {clip(plainDescription(o.description), 180)}
         </p>
       )}
       <div style={{ marginTop: 12 }}>
@@ -198,4 +199,8 @@ export function TermsLines({ terms }: { terms: SummaryTerms[] }) {
       {rest.length > 0 && <p style={{ fontSize: 12, color: theme.textDim, margin: '4px 0' }}>{rest.join(' · ')}</p>}
     </>
   );
+}
+
+function clip(s: string, max: number): string {
+  return s.length > max ? `${s.slice(0, max)}…` : s;
 }

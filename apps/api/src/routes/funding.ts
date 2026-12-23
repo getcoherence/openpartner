@@ -20,6 +20,7 @@
  * to show, so revoke keeps working.
  */
 
+import { onboardingBrandStripe } from '../brand-stripe.js';
 import { Router } from 'express';
 import { z } from '../zod.js';
 import type Stripe from 'stripe';
@@ -28,7 +29,7 @@ import { requireAdmin, requireAuth } from '../auth.js';
 import { requireStripe } from '../stripe.js';
 import { tenantOf } from '../tenancy.js';
 import { getTenantBillingState } from '../billing-plan.js';
-import { fundingEnabled, FUNDING_TERMS_VERSION, minorToMajorString } from '../funding/state.js';
+import { fundingEnabled, FUNDING_TERMS_VERSION, minorToMajorString, payoutLockKey } from '../funding/state.js';
 import { getFundingAuthorization } from '../funding/reserve.js';
 import { ulid } from 'ulid';
 
@@ -122,6 +123,12 @@ fundingRouter.post('/billing/funding/setup', requireAuth, requireAdmin, async (r
   const state = await getTenantBillingState(db, tenantId);
   if (state.mode === 'selfhost') return res.status(400).json({ error: 'no_billing_in_selfhost' });
   if (!fundingEnabled()) return res.status(409).json(FUNDING_NOT_ENABLED);
+  // The two hosted rails never both hold a brand's commissions
+  // (docs/brand-stripe-payouts.md). A brand paying from its own Stripe
+  // disconnects that first.
+  if (await onboardingBrandStripe(db, tenantId)) {
+    return res.status(409).json({ error: 'brand_stripe_connected', detail: 'This brand pays partners from its own Stripe account. Disconnect it before setting up commission funding.' });
+  }
   if (!state.stripeCustomerId || !state.stripeSubscriptionId) {
     return res.status(409).json({
       error: 'subscription_required',
@@ -157,6 +164,12 @@ fundingRouter.post('/billing/funding/complete', requireAuth, requireAdmin, async
   const { db, tenantId } = tenantOf(req);
   // A setup started before the flag was pulled records nothing.
   if (!fundingEnabled()) return res.status(409).json(FUNDING_NOT_ENABLED);
+  // The two hosted rails never both hold a brand's commissions
+  // (docs/brand-stripe-payouts.md). A brand paying from its own Stripe
+  // disconnects that first.
+  if (await onboardingBrandStripe(db, tenantId)) {
+    return res.status(409).json({ error: 'brand_stripe_connected', detail: 'This brand pays partners from its own Stripe account. Disconnect it before setting up commission funding.' });
+  }
   const body = z.object({ sessionId: z.string().min(1) }).safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'invalid_body', detail: body.error.flatten() });
 
@@ -199,7 +212,15 @@ fundingRouter.post('/billing/funding/complete', requireAuth, requireAdmin, async
 
   // One live authorization per tenant (unique tenantId, revoked rows
   // deleted on replace) — completing setup again rotates the mandate.
-  await db.transaction(async (trx) => {
+  // Under the tenant's payout lock, the one connecting a brand's own
+  // Stripe takes, and re-checked inside it: of a funding setup and a
+  // Stripe connection racing each other exactly one is recorded.
+  // The lock is WAITED for: Checkout has already succeeded, and answering
+  // "busy" would drop a mandate the admin just gave.
+  const refused = await db.transaction(async (trx): Promise<'brand_stripe_connected' | null> => {
+    const [classId, objId] = payoutLockKey(tenantId);
+    await trx.raw('select pg_advisory_xact_lock(?, ?)', [classId, objId]);
+    if (await onboardingBrandStripe(trx, tenantId)) return 'brand_stripe_connected';
     await trx(TABLES.HostedFundingAuthorization).where({ tenantId }).del();
     await trx(TABLES.HostedFundingAuthorization).insert({
       id: ulid(),
@@ -211,7 +232,11 @@ fundingRouter.post('/billing/funding/complete', requireAuth, requireAdmin, async
       acceptedAt: new Date(),
       revokedAt: null,
     });
+    return null;
   });
+  if (refused) {
+    return res.status(409).json({ error: refused, detail: 'This brand pays partners from its own Stripe account. Disconnect it before setting up commission funding.' });
+  }
 
   const auth = await getFundingAuthorization(db, tenantId);
   res.json({ ok: true, authorization: { acceptedAt: auth!.acceptedAt, termsVersion: auth!.termsVersion } });

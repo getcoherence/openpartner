@@ -36,9 +36,11 @@ interface Program {
   createdAt: string;
 }
 
-let wizard: { available: boolean; redirect: boolean; completedAt: string | null; exitedAt: string | null; step: number; programId: string | null; hints: { percent: string; fixed: string } };
+let wizard: { available: boolean; redirect: boolean; required?: boolean; completedAt: string | null; exitedAt: string | null; step: number; programId: string | null; hints: { percent: string; fixed: string } };
 let onboarding: { networkConnected: boolean; networkListingSkipped: boolean; trackingInstalled: boolean; approvalStatus: 'pending' | 'approved' };
 let programs: Program[];
+/** The Stripe connection is on offer (hosted, configured). */
+let stripeApp: boolean;
 let billing: Record<string, unknown>;
 /** Every write, in order: "METHOD path" and its body. */
 let writes: Array<[string, Record<string, unknown>]>;
@@ -69,6 +71,7 @@ beforeEach(() => {
   wizard = { available: true, redirect: true, completedAt: null, exitedAt: null, step: 0, programId: null, hints: { percent: 'Most SaaS programs pay 20–30%.', fixed: 'Flat hint.' } };
   onboarding = { networkConnected: false, networkListingSkipped: false, trackingInstalled: false, approvalStatus: 'pending' };
   programs = [];
+  stripeApp = false;
   billing = {
     mode: 'revshare',
     plan: null,
@@ -137,6 +140,7 @@ beforeEach(() => {
     }
     if (path === '/billing/checkout' && method === 'POST') return json(200, { url: 'https://checkout.stripe.com/test' });
     if (path === '/admin/tracking-health/send-to-developer' && method === 'POST') return json(200, { ok: true });
+    if (path === '/stripe-app/connection' && stripeApp) return json(200, { available: true, modes: ['live'], connection: null });
     return json(404, { error: 'not_found' });
   }) as typeof fetch;
 });
@@ -223,14 +227,24 @@ describe('setup wizard', () => {
     fireEvent.change(screen.getByLabelText('Attribution window'), { target: { value: '90' } });
     next();
 
-    // 3. Tracking
-    await heading('Tracking');
+    // 4. Plan (this brand isn't on the Network: no marketplace step)
+    await heading('Plan');
     expect(sent('PATCH /programs/p1')[0]).toEqual({
       commissionRule: [{ trigger: 'every', type: 'percent', value: 25, recurring: true }],
       attributionWindowDays: 90,
       recruiterCommissionPercent: 10,
       recruiterCommissionMonths: null,
     });
+    expect(screen.queryByText('Marketplace')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.queryByLabelText('Enterprise')).toBeNull();
+    fireEvent.click(screen.getByLabelText(/^Revshare/));
+    expect(screen.getByText('No card now. You’ll add one before your first partner joins.')).toBeTruthy();
+    next();
+
+    // 5. Tracking, last
+    await heading('Tracking');
+    expect(sent('POST /billing/plan')).toEqual([{ plan: 'revshare' }]);
     expect(screen.getByLabelText('Tracking script tag').textContent).toBe(
       '<script src="http://localhost:3000/op.js" data-api-url="http://localhost:3000/api"></script>',
     );
@@ -240,16 +254,7 @@ describe('setup wizard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     expect(await screen.findByText('Sent to dev@example.com.')).toBeTruthy();
     expect(sent('POST /admin/tracking-health/send-to-developer')).toEqual([{ email: 'dev@example.com' }]);
-    // Nothing here is required to go on.
-    next();
-
-    // 5. Plan (this brand isn't on the Network: no marketplace step)
-    await heading('Plan');
-    expect(screen.queryByText('Marketplace')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(true);
-    expect(screen.queryByLabelText('Enterprise')).toBeNull();
-    fireEvent.click(screen.getByLabelText(/^Revshare/));
-    expect(screen.getByText('No card now. You’ll add one before your first partner joins.')).toBeTruthy();
+    // This brand isn't held in the wizard, so nothing here is required to go on.
     next();
 
     // Recap
@@ -260,20 +265,20 @@ describe('setup wizard', () => {
     expect(screen.getByText('10% of a recruit’s commissions')).toBeTruthy();
     expect(screen.getByText('Not verified yet')).toBeTruthy();
     expect(screen.getByText('Revshare, add a card before your first partner')).toBeTruthy();
-    expect(screen.getByText(/We’re reviewing your brand/)).toBeTruthy();
+    expect(screen.getByText('Next step: set up tracking. We approve your brand after that.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Finish later' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Go to dashboard' }));
     expect(await screen.findByText('the dashboard')).toBeTruthy();
     expect(sent('POST /config/onboarding').at(-1)).toEqual({ wizardCompleted: true });
-    expect(sent('POST /config/onboarding').map((b) => b.wizardStep).filter(Boolean)).toEqual([1, 2, 3, 5]);
+    expect(sent('POST /config/onboarding').map((b) => b.wizardStep).filter(Boolean)).toEqual([1, 2, 4, 5]);
   });
 
   it('resumes after the last saved step, with what was saved', async () => {
     programs = [existingProgram({ recruiterCommissionPercent: null })];
     wizard.step = 2;
     renderWizard();
-    await heading('Tracking');
+    await heading('Plan');
 
     // Back to a step saved with two-tier off: it stays off.
     next('Back');
@@ -304,13 +309,13 @@ describe('setup wizard', () => {
     await heading('Commission');
     expect(screen.getByText(/custom commission rules/)).toBeTruthy();
     next();
-    await heading('Tracking');
+    await heading('Plan');
     expect(sent('PATCH /programs/p1')[0]).toEqual({ attributionWindowDays: 60, recruiterCommissionPercent: 10, recruiterCommissionMonths: null });
   });
 
   it('marketplace: listing needs a description; private is the checklist’s "Not now"', async () => {
     programs = [existingProgram()];
-    wizard.step = 3;
+    wizard.step = 2;
     onboarding.networkConnected = true;
     renderWizard();
     await heading('Marketplace');
@@ -320,7 +325,7 @@ describe('setup wizard', () => {
     next();
     await heading('Plan');
     expect(sent('PATCH /programs/p1')).toEqual([{ shareOnNetwork: true, marketplaceDescription: 'Accounting for bakeries.' }]);
-    expect(sent('POST /config/onboarding').at(-1)).toEqual({ wizardStep: 4, networkListingSkipped: false });
+    expect(sent('POST /config/onboarding').at(-1)).toEqual({ wizardStep: 3, networkListingSkipped: false });
 
     next('Back');
     await heading('Marketplace');
@@ -328,7 +333,7 @@ describe('setup wizard', () => {
     next();
     await heading('Plan');
     expect(sent('PATCH /programs/p1').at(-1)).toEqual({ shareOnNetwork: false });
-    expect(sent('POST /config/onboarding').at(-1)).toEqual({ wizardStep: 4, networkListingSkipped: true });
+    expect(sent('POST /config/onboarding').at(-1)).toEqual({ wizardStep: 3, networkListingSkipped: true });
   });
 
   it('Flex: the plan from sign-up is preselected and goes to Stripe, first charge at the trial’s end', async () => {
@@ -348,7 +353,7 @@ describe('setup wizard', () => {
       cancelUrl: 'http://localhost:3000/setup?checkout=cancelled',
     });
     // The step isn't marked done until Checkout is: backing out returns here.
-    expect(sent('POST /config/onboarding').some((b) => b.wizardStep === 5)).toBe(false);
+    expect(sent('POST /config/onboarding').some((b) => b.wizardStep === 4)).toBe(false);
   });
 
   it('Flex with the trial nearly over says the card is charged today', async () => {
@@ -372,21 +377,30 @@ describe('setup wizard', () => {
 
     fireEvent.click(screen.getByLabelText(/^Revshare/));
     next();
-    await heading('You’re set up');
+    await heading('Tracking');
     expect(sent('POST /billing/plan')).toEqual([{ plan: 'revshare' }]);
     expect(sent('POST /billing/checkout')).toEqual([]);
   });
 
-  it('a completed Checkout comes back to the recap and waits for the subscription to show', async () => {
-    programs = [existingProgram({ recruiterCommissionPercent: '10.00' })];
+  it('a completed Checkout goes on to tracking, the step after the plan', async () => {
+    programs = [existingProgram()];
     wizard.step = 3;
+    billing = { ...billing, mode: 'flat', plan: 'flex' };
+    renderWizard('/setup?checkout=success');
+    await heading('Tracking');
+    await waitFor(() => expect(sent('POST /config/onboarding')).toContainEqual({ wizardStep: 4 }));
+  });
+
+  it('a completed Checkout from the recap’s Edit comes back to the recap and waits for the subscription to show', async () => {
+    programs = [existingProgram({ recruiterCommissionPercent: '10.00' })];
+    wizard.step = 5;
     billing = { ...billing, mode: 'flat', plan: 'flex' };
     subscribeAfterReads = 1;
     renderWizard('/setup?checkout=success');
     await heading('You’re set up');
     expect(screen.getByText('Flex, confirming your payment method…')).toBeTruthy();
     expect(await screen.findByText(/^Flex, first charge on /, {}, { timeout: 6000 })).toBeTruthy();
-    expect(sent('POST /config/onboarding')).toContainEqual({ wizardStep: 5 });
+    expect(sent('POST /config/onboarding')).toContainEqual({ wizardStep: 4 });
     // Subscribed: the plan is no longer the wizard's to change.
     const rows = screen.getAllByRole('button', { name: 'Edit' });
     expect(rows).toHaveLength(4);
@@ -401,7 +415,7 @@ describe('setup wizard', () => {
     expect(screen.getByText(/Flex plan active\. First charge on /)).toBeTruthy();
     expect(screen.queryByLabelText(/^Revshare/)).toBeNull();
     next();
-    await heading('You’re set up');
+    await heading('Tracking');
     expect(sent('POST /billing/plan')).toEqual([]);
   });
 
@@ -429,6 +443,8 @@ describe('setup wizard', () => {
     expect(screen.getByText('Billed by invoice. Start the plan from Billing when you’re ready.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Continue to Stripe' })).toBeNull();
     type('GSTIN', '27AAPFU0939F1ZV');
+    next();
+    await heading('Tracking');
     next();
     await heading('You’re set up');
     expect(sent('POST /billing/checkout')).toEqual([]);
@@ -468,6 +484,49 @@ describe('setup wizard', () => {
     await heading('You’re set up');
     expect(screen.getByText('Acme Partners')).toBeTruthy();
   });
+
+  it('a brand in review is held: no "Finish later", and tracking must pass before it can go on', async () => {
+    programs = [existingProgram()];
+    // Even a wizard finished before: the hold reopens it at tracking.
+    wizard = { ...wizard, step: 5, completedAt: 'earlier', required: true };
+    billing = { ...billing, plan: 'revshare' };
+    stripeApp = true;
+    renderWizard();
+    await heading('Tracking');
+    expect(screen.queryByRole('button', { name: 'Finish later' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Sign out' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('It has to pass before we review your brand.')).toBeTruthy();
+    // All three ways to link a test click to a customer are on the step.
+    expect(screen.getByLabelText(/^Script on your site/)).toBeTruthy();
+    expect(await screen.findByLabelText(/^Stripe checkout/)).toBeTruthy();
+    expect(screen.getByLabelText(/^Call from your server/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(/^Stripe checkout/));
+    expect(await screen.findByRole('heading', { name: 'Stripe' })).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(/^Call from your server/));
+    expect(await screen.findByRole('button', { name: 'Generate key' })).toBeTruthy();
+    expect(screen.queryByText('the dashboard')).toBeNull();
+  });
+
+  it('once tracking passes, a held brand goes on to the recap and the dashboard', async () => {
+    programs = [existingProgram()];
+    wizard = { ...wizard, step: 4, required: true };
+    billing = { ...billing, plan: 'revshare' };
+    renderWizard();
+    await heading('Tracking');
+    // The test click landed: the API lifts the hold, and with the operator
+    // switch off the wizard is no longer "available" either.
+    // Where Stripe can't be connected, the option isn't shown at all.
+    expect(screen.queryByLabelText(/^Stripe checkout/)).toBeNull();
+    onboarding.trackingInstalled = true;
+    wizard = { ...wizard, required: false, available: false, redirect: false };
+    expect(await screen.findByText('Tracking verified.', {}, { timeout: 8000 })).toBeTruthy();
+    next();
+    await heading('You’re set up');
+    expect(screen.getByText('In review. We’ll email you when your brand is approved.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Go to dashboard' }));
+    expect(await screen.findByText('the dashboard')).toBeTruthy();
+  }, 12_000);
 
   it('sends a brand the wizard isn’t for to the dashboard', async () => {
     programs = [existingProgram()];
@@ -547,7 +606,8 @@ describe('the dashboard and the wizard', () => {
         </QueryClientProvider>
       </MemoryRouter>,
     );
-    expect(await screen.findByText('Getting started')).toBeTruthy();
+    // This brand is still in signup review, so the card is the numbered one.
+    expect(await screen.findByText('Get listed')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Continue setup' })).toBeNull();
   });
 });

@@ -313,3 +313,29 @@ export async function setSetupWizardSettings(
     .merge({ value: next as unknown as never, updatedByEmail: operatorEmail, updatedAt: new Date() });
   return next;
 }
+
+/**
+ * Where a brand admin on the hosted platform reaches the people who run it:
+ * the Help link in the admin sidebar (GET /admin/platform-support). Unset
+ * until an operator saves an address, and never read on a single-tenant
+ * install, whose admins are their own operators.
+ */
+export interface SupportSettings {
+  email: string | null;
+}
+
+const SUPPORT_KEY = 'support';
+
+export async function getSupportSettings(db: Knex): Promise<SupportSettings> {
+  const row = await db<PlatformSettingRow>(TABLES.PlatformSetting).where({ key: SUPPORT_KEY }).first();
+  const v = (row?.value ?? {}) as Partial<SupportSettings>;
+  return { email: typeof v.email === 'string' && v.email ? v.email : null };
+}
+
+export async function setSupportSettings(db: Knex, value: SupportSettings, operatorEmail: string): Promise<SupportSettings> {
+  await db(TABLES.PlatformSetting)
+    .insert({ key: SUPPORT_KEY, value: value as unknown as never, updatedByEmail: operatorEmail, updatedAt: new Date() })
+    .onConflict('key')
+    .merge({ value: value as unknown as never, updatedByEmail: operatorEmail, updatedAt: new Date() });
+  return value;
+}

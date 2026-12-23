@@ -23,6 +23,7 @@ import {
 import { grantScope, requireAuth, requirePartnerOrAdmin } from '../auth.js';
 import { afterCommit, tenantOf } from '../tenancy.js';
 import { resolvePayoutMethod } from '../payout-method.js';
+import { brandStripeOffered, partnerOnBrandRail, payingBrandStripe } from '../brand-stripe.js';
 import {
   deletePayoutProfile,
   getPayoutProfile,
@@ -65,19 +66,22 @@ function view(profile: OpenedPayoutProfile | null) {
  *  Stripe Connect (these details aren't used). `rail` is the brand's
  *  setting behind that, so the partner portal can tell "connect Stripe"
  *  from "the brand pays you itself". */
-async function payoutRail(req: Request, partner: Pick<PartnerRow, 'stripeConnectAccountId'>) {
+async function payoutRail(req: Request, partner: Pick<PartnerRow, 'stripeConnectAccountId' | 'metadata'>) {
   const { db, tenantId } = tenantOf(req);
   const tenant = await db<TenantRow>(TABLES.Tenant).where({ id: tenantId }).first(['payoutRailPreference']);
   const rail: PayoutRailPreference = tenant?.payoutRailPreference ?? 'auto';
-  return { paidVia: resolvePayoutMethod(rail, partner), rail };
+  // The planner's own rule (payouts.ts): under a brand's Stripe account,
+  // only a partner account it can pay counts as connected.
+  const brand = (await brandStripeOffered()) ? await payingBrandStripe(db, tenantId) : null;
+  return { paidVia: resolvePayoutMethod(rail, partnerOnBrandRail(partner, brand)), rail };
 }
 
 async function findPartner(req: Request) {
   const { db, tenantId } = tenantOf(req);
   return (await db<PartnerRow>(TABLES.Partner)
     .where({ id: req.params.id, tenantId })
-    .first(['id', 'name', 'email', 'activatedAt', 'portalAccess', 'stripeConnectAccountId'])) as
-    | Pick<PartnerRow, 'id' | 'name' | 'email' | 'activatedAt' | 'portalAccess' | 'stripeConnectAccountId'>
+    .first(['id', 'name', 'email', 'activatedAt', 'portalAccess', 'stripeConnectAccountId', 'metadata'])) as
+    | Pick<PartnerRow, 'id' | 'name' | 'email' | 'activatedAt' | 'portalAccess' | 'stripeConnectAccountId' | 'metadata'>
     | undefined;
 }
 

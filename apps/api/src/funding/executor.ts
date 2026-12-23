@@ -47,6 +47,7 @@ import { payoutStatementUrl } from '../portal-url.js';
 import { opsFundedTransfersHeldEmail } from '../email-templates.js';
 import { getPortalBaseUrl } from '../portal-url.js';
 import { isDefiniteStripeError, listTransferGroup, readGeneration } from '../payout-transfers.js';
+import { connectAccountReady } from '../payout-method.js';
 
 /** Ambiguity window: within it, retrying the frozen key is safe (Stripe
  *  replays); past it the key may be pruned and we must reconcile. */
@@ -316,8 +317,7 @@ async function executePartnerTransfer(
       | PartnerRow
       | undefined;
     const destination = partner?.stripeConnectAccountId;
-    const meta = (partner?.metadata ?? {}) as { stripe?: { payoutsEnabled?: boolean } };
-    if (!destination || meta.stripe?.payoutsEnabled !== true) {
+    if (!destination || !partner || !connectAccountReady(partner)) {
       // Partner became transfer-unready after funding — allocation stays
       // live; the deadline alert escalates it to a residual disposition.
       console.error(

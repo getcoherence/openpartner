@@ -19,6 +19,7 @@
  *     the PlatformAdmin contract).
  */
 
+import { getBrandStripeSettings, setBrandStripeSettings } from '../brand-stripe.js';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { offsetDateTime, z } from '../zod.js';
 import { ulid } from 'ulid';
@@ -144,6 +145,8 @@ import {
   setTrackingGateSettings,
   getSetupWizardSettings,
   setSetupWizardSettings,
+  getSupportSettings,
+  setSupportSettings,
   SETUP_WIZARD_HINT_MAX,
 } from '../platform-settings.js';
 import { trackingGateEnforced, trackingVerifiedFor } from '../tracking-verification.js';
@@ -1516,6 +1519,53 @@ platformAdminRouter.put(
   },
 );
 
+// --------------------------------------------------------------------------
+// Pay with Stripe (brand-stripe.ts): whether hosted brands may connect their
+// own Stripe account to pay partners. Off until an operator turns it on.
+// --------------------------------------------------------------------------
+
+platformAdminRouter.get('/platform-admin/brand-stripe', requirePlatformAdmin, async (_req, res) => {
+  res.json({ settings: await getBrandStripeSettings(db) });
+});
+
+platformAdminRouter.put(
+  '/platform-admin/brand-stripe',
+  requirePlatformAdmin,
+  requirePlatformAdminWrite,
+  async (req, res) => {
+    const body = z.object({ enabled: z.boolean() }).strict().safeParse(req.body ?? {});
+    if (!body.success) return res.status(400).json({ error: 'invalid_body', detail: body.error.flatten() });
+    const actor = req.platformAdminActor!;
+    const settings = await setBrandStripeSettings(db, body.data, actor.email);
+    await writeAudit(db, { actor, action: 'brand_stripe.settings', targetType: 'platform', detail: { ...settings } });
+    res.json({ settings });
+  },
+);
+
+// --------------------------------------------------------------------------
+// Support address (platform-settings.ts): the Help link brand admins see.
+// --------------------------------------------------------------------------
+
+platformAdminRouter.get('/platform-admin/support', requirePlatformAdmin, async (_req, res) => {
+  res.json({ settings: await getSupportSettings(db) });
+});
+
+const supportSettingsSchema = z.object({ email: z.string().trim().toLowerCase().email().max(254).nullable() }).strict();
+
+platformAdminRouter.put(
+  '/platform-admin/support',
+  requirePlatformAdmin,
+  requirePlatformAdminWrite,
+  async (req, res) => {
+    const body = supportSettingsSchema.safeParse(req.body ?? {});
+    if (!body.success) return res.status(400).json({ error: 'invalid_body', detail: body.error.flatten() });
+    const actor = req.platformAdminActor!;
+    const settings = await setSupportSettings(db, body.data, actor.email);
+    await writeAudit(db, { actor, action: 'support.settings', targetType: 'platform', detail: { ...settings } });
+    res.json({ settings });
+  },
+);
+
 const runSchema = z.object({ dryRun: z.boolean().default(true) });
 
 /** Preview (dryRun, the default — read-only operators may preview) or send
@@ -2127,7 +2177,7 @@ const creatorIndexSettingsSchema = z
     hiddenRegions: z.array(z.string().trim().toUpperCase().regex(/^[A-Z]{2}-[A-Z0-9]{1,3}$/)).max(100),
     seedQueries: z.array(z.string().trim().min(3).max(200)).max(50),
     discoverySources: z
-      .object({ storefronts: z.boolean(), sponsorPages: z.boolean(), mediaKits: z.boolean().optional(), people: z.boolean(), creatorDatabase: z.boolean().optional() })
+      .object({ storefronts: z.boolean(), sponsorPages: z.boolean(), mediaKits: z.boolean().optional(), people: z.boolean(), creatorDatabase: z.boolean().optional(), newsletters: z.boolean().optional() })
       .strict()
       .optional(),
     // Creators the creator database source takes per Discover run.

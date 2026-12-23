@@ -151,14 +151,16 @@ export async function runPayoutsJob() {
     // (their commissions are already paid, so nothing re-announces them).
     // A tenant whose run threw never gets here and announces nothing.
     (tenantId, result) => {
-      if ('pendingNotifications' in result) dispatchPayoutNotifications(tenantId, result.pendingNotifications);
+      if ('pendingNotifications' in result) {
+        dispatchPayoutNotifications(tenantId, result.pendingNotifications, result.pendingCapNotice);
+      }
     },
   );
   // The notifications (one per commission) are stripped from the
   // returned summary, which the scheduler logs.
   const summary = planned.map((t) => {
     if (!t.result || !('pendingNotifications' in t.result)) return t;
-    const { pendingNotifications: _announced, ...result } = t.result;
+    const { pendingNotifications: _announced, pendingCapNotice: _capNotice, ...result } = t.result;
     return { ...t, result };
   });
   // The intents are durable too, so their transfers can be posted (audit
@@ -262,6 +264,16 @@ const JOBS: ScheduledJob[] = [
     handler: async () => {
       const { reconcileNetworkReview } = await import('./network-review-reconcile.js');
       return reconcileNetworkReview();
+    },
+  },
+  {
+    name: 'brand-ready-for-review-alert',
+    cronExpr: '*/5 * * * *',
+    description:
+      'Hosted multi-tenant: email platform ops once when a brand in review has a program and verified tracking, so it is waiting on approval (every 5 minutes)',
+    handler: async () => {
+      const { alertOpsToBrandsReadyForReview } = await import('./brand-ready-for-review.js');
+      return alertOpsToBrandsReadyForReview();
     },
   },
   {
@@ -403,6 +415,17 @@ const JOBS: ScheduledJob[] = [
       if (getMode() === 'selfhost') return { skipped: 'selfhost' };
       const { reconcileTenantSubscriptions } = await import('./billing-lifecycle.js');
       return reconcileTenantSubscriptions(db);
+    },
+  },
+  {
+    name: 'brand-stripe-transfer-reread',
+    cronExpr: '35 4 * * *',
+    description:
+      'For each hosted brand paying partners from its own Stripe account, re-read the transfers behind the last 90 days of payouts and record any reversal a missed webhook left unseen (brand-stripe.ts; daily 04:35 UTC)',
+    handler: async () => {
+      if (getMode() === 'selfhost') return { skipped: 'selfhost' };
+      const { sweepBrandStripeTransfers } = await import('./routes/brand-stripe-webhook.js');
+      return sweepBrandStripeTransfers();
     },
   },
   {
@@ -635,6 +658,8 @@ export const TENANT_PURGE_ORDER = [
   TABLES.PaypalPayoutBatch,
   TABLES.PaypalSubscription,
   TABLES.PaypalConnection,
+  TABLES.BrandStripeConnection,
+  TABLES.BrandStripeSandbox,
   TABLES.PortalCustomDomain,
   // Before Payout (PayoutReversal.payoutId).
   TABLES.PayoutReversal,

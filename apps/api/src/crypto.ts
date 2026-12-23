@@ -77,6 +77,31 @@ export function decryptSecret(envelope: string): string {
   return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
 }
 
+/**
+ * Seal a secret so it only opens where it was put. `context` (say
+ * `brand-stripe:<tenantId>:<rowId>`) is authenticated with the ciphertext,
+ * so an envelope copied onto another row or tenant fails to open instead of
+ * handing that tenant someone else's credential. `encryptSecret` proves the
+ * value wasn't altered, not that it is in the right place.
+ */
+export function sealBound(plaintext: string, context: string): string {
+  const iv = randomBytes(IV_LEN);
+  const cipher = createCipheriv(ALG, masterKey(), iv);
+  cipher.setAAD(Buffer.from(context, 'utf8'));
+  const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), ct]).toString('base64');
+}
+
+/** Open a `sealBound` envelope. Throws if it was altered or sealed for a
+ *  different context. */
+export function openBound(envelope: string, context: string): string {
+  const buf = Buffer.from(envelope, 'base64');
+  const decipher = createDecipheriv(ALG, masterKey(), buf.subarray(0, IV_LEN), { authTagLength: 16 });
+  decipher.setAAD(Buffer.from(context, 'utf8'));
+  decipher.setAuthTag(buf.subarray(IV_LEN, IV_LEN + 16));
+  return Buffer.concat([decipher.update(buf.subarray(IV_LEN + 16)), decipher.final()]).toString('utf8');
+}
+
 /** For tests. Resets the cached master key so a test can set env + re-encrypt. */
 export function __resetCryptoKeyForTests(): void {
   cachedKey = null;

@@ -13,7 +13,7 @@
  * hosted brands with no program yet, when the operator switch is on.
  */
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Navigate, useNavigate, useSearchParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { clickDestinationProblem } from '@openpartner/db';
@@ -29,6 +29,8 @@ import { Stepper } from '../../lib/Stepper.js';
 import { CodeSnippet, useScriptTag } from '../../lib/InstallSnippet.js';
 import { commissionExample } from '../../lib/commission-example.js';
 import { TestClickPanel, testClickErrorMessage } from './TrackingHealth.js';
+import { KeysPanel, StripeAppCard } from './Integrations.js';
+import { signOutOfWorkspace } from '../../lib/sign-out.js';
 
 // ---------------------------------------------------------------------------
 // What the wizard reads
@@ -37,6 +39,9 @@ import { TestClickPanel, testClickErrorMessage } from './TrackingHealth.js';
 export interface SetupWizardStatus {
   available: boolean;
   redirect: boolean;
+  /** In signup review with a step still open: the wizard is the only page.
+   *  Absent on an older API. */
+  required?: boolean;
   completedAt: string | null;
   exitedAt: string | null;
   step: number;
@@ -112,7 +117,9 @@ export function SetupWizardGate({ enabled, children }: { enabled: boolean; child
 
 /** Canonical step numbers: what `wizard.step` counts, whatever steps show. */
 type StepId = 'program' | 'commission' | 'tracking' | 'marketplace' | 'plan';
-const STEP_NUMBER: Record<StepId, number> = { program: 1, commission: 2, tracking: 3, marketplace: 4, plan: 5 };
+// Tracking is last: it is the step we approve a brand on, and the one that
+// can take a developer a day.
+const STEP_NUMBER: Record<StepId, number> = { program: 1, commission: 2, marketplace: 3, plan: 4, tracking: 5 };
 const STEP_LABEL: Record<StepId, string> = {
   program: 'Program',
   commission: 'Commission',
@@ -196,7 +203,15 @@ export function SetupWizardPage() {
   const failed = status.error ?? programs.error ?? billing.error;
   const wizard = status.data?.wizard;
 
-  if (!loading && !failed && !wizard?.available && !leave.isPending && !leave.isSuccess) {
+  // Held here until the steps are done (wizard.required): no "Finish later",
+  // and no recap before tracking is verified. Passing the last step lifts
+  // the hold, and may close the wizard with it (the operator switch is off,
+  // or it was finished before): a brand that was held stays to see it pass.
+  const required = wizard?.required === true;
+  const held = useRef(false);
+  if (required) held.current = true;
+
+  if (!loading && !failed && !wizard?.available && !held.current && !leave.isPending && !leave.isSuccess) {
     return <Navigate to={`${tenantBase}/`} replace />;
   }
 
@@ -210,10 +225,11 @@ export function SetupWizardPage() {
   const steps: StepId[] = [
     'program',
     'commission',
-    'tracking',
     ...(!whiteLabel && status.data?.networkConnected ? (['marketplace'] as const) : []),
     ...(b && b.mode !== 'selfhost' && b.plan !== 'enterprise' ? (['plan'] as const) : []),
+    'tracking',
   ];
+  const verified = !!status.data?.trackingInstalled;
 
   // Where to resume: the first step not saved yet. Without a program
   // everything else has nothing to edit, so it starts over at the top.
@@ -222,9 +238,8 @@ export function SetupWizardPage() {
     ? 'program'
     : checkout === 'cancelled' && steps.includes('plan')
       ? 'plan'
-      : checkout === 'success'
-        ? 'recap'
-        : (steps.find((s) => STEP_NUMBER[s] > saved) ?? 'recap');
+      : (steps.find((s) => STEP_NUMBER[s] > (checkout === 'success' ? Math.max(saved, STEP_NUMBER.plan) : saved)) ??
+        (required && !verified ? 'tracking' : 'recap'));
   const current = at ?? resumeAt;
   const index = current === 'recap' ? steps.length : steps.indexOf(current);
 
@@ -255,10 +270,20 @@ export function SetupWizardPage() {
           <h1 style={{ fontSize: 20, fontWeight: 600, margin: 0, minWidth: 0, overflowWrap: 'anywhere' }}>
             Set up {programName}
           </h1>
-          {current !== 'recap' && (
-            <Button variant="ghost" size="sm" disabled={leave.isPending} onClick={() => leave.mutate({ wizardExited: true })}>
-              Finish later
+          {required ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void signOutOfWorkspace().then(() => nav(`${tenantBase}/login`))}
+            >
+              Sign out
             </Button>
+          ) : (
+            current !== 'recap' && (
+              <Button variant="ghost" size="sm" disabled={leave.isPending} onClick={() => leave.mutate({ wizardExited: true })}>
+                Finish later
+              </Button>
+            )
           )}
         </div>
         <ErrorBanner error={failed ?? leave.error} />
@@ -280,7 +305,7 @@ export function SetupWizardPage() {
                 />
               )}
               {current === 'tracking' && program && (
-                <TrackingStep program={program} verified={!!status.data?.trackingInstalled} onBack={back} onDone={next} />
+                <TrackingStep program={program} verified={verified} required={required} onBack={back} onDone={next} />
               )}
               {current === 'marketplace' && program && (
                 <MarketplaceStep
@@ -631,22 +656,36 @@ function ExampleRow({ label, value, strong }: { label: string; value: string; st
 }
 
 // ---------------------------------------------------------------------------
-// 3. Tracking
+// 5. Tracking
 // ---------------------------------------------------------------------------
+
+type TrackingMethod = 'script' | 'stripe' | 'api';
+
+/** Back from the Stripe install, the URL carries its result: open on Stripe
+ *  so the card that reads it is mounted. */
+function initialTrackingMethod(): TrackingMethod {
+  const q = new URLSearchParams(window.location.search);
+  return q.has('stripe_app_grant') || q.has('stripe_app_error') ? 'stripe' : 'script';
+}
 
 function TrackingStep({
   program,
   verified,
+  required,
   onBack,
   onDone,
 }: {
   program: WizardProgram;
   verified: boolean;
+  /** The brand is held in the wizard: it can't go on until this passes. */
+  required: boolean;
   onBack?: () => void;
   onDone: () => Promise<void>;
 }) {
+  const qc = useQueryClient();
   const scriptTag = useScriptTag();
   const testRoot = useShareUrlRoot();
+  const [method, setMethod] = useState<TrackingMethod>(initialTrackingMethod);
   const [sending, setSending] = useState(false);
   const [email, setEmail] = useState('');
   const [test, setTest] = useState<{ id: string; url: string } | null>(null);
@@ -657,6 +696,27 @@ function TrackingStep({
     mutationFn: () => api('/admin/tracking-health/send-to-developer', { method: 'POST', body: { email: email.trim() } }),
   });
   const save = useMutation({ mutationFn: () => saveStep('tracking'), onSuccess: onDone });
+  // The Stripe connection isn't offered everywhere (the card's own query,
+  // same key): without it the option would open onto nothing.
+  const stripe = useQuery({
+    queryKey: ['stripe-app'],
+    queryFn: () => api<{ available: boolean }>('/stripe-app/connection'),
+    retry: false,
+  });
+  const support = useQuery({
+    queryKey: ['platform-support'],
+    queryFn: () => api<{ email: string | null }>('/admin/platform-support'),
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+
+  // A developer may finish this from somewhere else (a deploy, a server
+  // call), so keep asking until it has passed.
+  useEffect(() => {
+    if (verified) return;
+    const t = setInterval(() => void qc.invalidateQueries({ queryKey: STATUS_KEY }), 5_000);
+    return () => clearInterval(t);
+  }, [verified, qc]);
 
   const startTest = async () => {
     if (!testRoot) return;
@@ -686,42 +746,69 @@ function TrackingStep({
   return (
     <>
       <StepTitle>Tracking</StepTitle>
-      <Label>Add this to every page of your site</Label>
-      <CodeSnippet code={scriptTag} label="Tracking script tag" />
-      <Hint>
-        Then call <code style={{ fontFamily: theme.fontMono }}>openpartner.identify(userId)</code> when someone signs up or logs in.
-      </Hint>
-
-      <div style={{ marginTop: 16 }}>
-        {send.isSuccess ? (
-          <div role="status" style={{ fontSize: 13, color: theme.success }}>
-            Sent to {email.trim()}.
-          </div>
-        ) : sending ? (
-          <>
-            <Label htmlFor="wiz-dev-email">Developer’s email</Label>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <Input
-                id="wiz-dev-email"
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="dev@example.com"
-                style={{ flex: 1, minWidth: 180 }}
-              />
-              <Button variant="secondary" disabled={!/^\S+@\S+\.\S+$/.test(email.trim()) || send.isPending} onClick={() => send.mutate()}>
-                {send.isPending ? 'Sending…' : 'Send'}
-              </Button>
+      <Choice
+        name="wiz-tracking"
+        checked={method === 'script'}
+        onSelect={() => setMethod('script')}
+        title="Script on your site"
+        detail="Your site knows who signed up."
+      >
+        <Label>Add this to every page of your site</Label>
+        <CodeSnippet code={scriptTag} label="Tracking script tag" />
+        <Hint>
+          Then call <code style={{ fontFamily: theme.fontMono }}>openpartner.identify(userId)</code> when someone signs up or logs in.
+        </Hint>
+        <div style={{ marginTop: 16 }}>
+          {send.isSuccess ? (
+            <div role="status" style={{ fontSize: 13, color: theme.success }}>
+              Sent to {email.trim()}.
             </div>
-            <Hint>We email them the script and the install guide.</Hint>
-            <ErrorBanner error={send.error ? sendErrorText(send.error) : null} />
-          </>
-        ) : (
-          <Button variant="secondary" onClick={() => setSending(true)}>
-            Send to a developer
-          </Button>
-        )}
-      </div>
+          ) : sending ? (
+            <>
+              <Label htmlFor="wiz-dev-email">Developer’s email</Label>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <Input
+                  id="wiz-dev-email"
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="dev@example.com"
+                  style={{ flex: 1, minWidth: 180 }}
+                />
+                <Button variant="secondary" disabled={!/^\S+@\S+\.\S+$/.test(email.trim()) || send.isPending} onClick={() => send.mutate()}>
+                  {send.isPending ? 'Sending…' : 'Send'}
+                </Button>
+              </div>
+              <Hint>We email them the script and the install guide.</Hint>
+              <ErrorBanner error={send.error ? sendErrorText(send.error) : null} />
+            </>
+          ) : (
+            <Button variant="secondary" onClick={() => setSending(true)}>
+              Send to a developer
+            </Button>
+          )}
+        </div>
+      </Choice>
+      {stripe.data?.available && (
+        <Choice
+          name="wiz-tracking"
+          checked={method === 'stripe'}
+          onSelect={() => setMethod('stripe')}
+          title="Stripe checkout"
+          detail="Customers pay through your Stripe."
+        >
+          <StripeAppCard />
+        </Choice>
+      )}
+      <Choice
+        name="wiz-tracking"
+        checked={method === 'api'}
+        onSelect={() => setMethod('api')}
+        title="Call from your server"
+        detail="Your server reports each conversion."
+      >
+        <KeysPanel />
+      </Choice>
 
       <div style={{ borderTop: `1px solid ${theme.borderSubtle}`, marginTop: 18, paddingTop: 14 }}>
         {verified ? (
@@ -734,7 +821,9 @@ function TrackingStep({
               <Button variant="secondary" disabled={!testRoot || making} onClick={() => void startTest()}>
                 {making ? 'Making a test link…' : 'Send a test click'}
               </Button>
-              <span style={{ fontSize: 12, color: theme.textMuted }}>Checks the script once it’s live.</span>
+              <span style={{ fontSize: 12, color: theme.textMuted }}>
+                {required ? 'It has to pass before we review your brand.' : 'Checks it once it’s live.'}
+              </span>
             </div>
             {testError && (
               <div style={{ marginTop: 8 }}>
@@ -742,12 +831,17 @@ function TrackingStep({
               </div>
             )}
             {test && <TestClickPanel test={test} onClose={() => setTest(null)} />}
+            {required && support.data?.email && (
+              <Hint>
+                Stuck? <a href={`mailto:${support.data.email}`} style={{ color: theme.accent }}>{support.data.email}</a>
+              </Hint>
+            )}
           </>
         )}
       </div>
 
       <ErrorBanner error={save.error ? errorText(save.error) : null} />
-      <Footer onBack={onBack} onNext={() => save.mutate()} busy={save.isPending} />
+      <Footer onBack={onBack} onNext={() => save.mutate()} busy={save.isPending} disabled={required && !verified} />
     </>
   );
 }
@@ -760,7 +854,7 @@ function sendErrorText(err: unknown): string {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Marketplace
+// 3. Marketplace
 // ---------------------------------------------------------------------------
 
 function MarketplaceStep({
@@ -826,7 +920,7 @@ function MarketplaceStep({
 }
 
 // ---------------------------------------------------------------------------
-// 5. Plan
+// 4. Plan
 // ---------------------------------------------------------------------------
 
 /** Mirrors the API's checkoutTrialEnd: Checkout carries the rest of the
@@ -1045,7 +1139,11 @@ function Recap({
         )}
       </div>
       {status.approvalStatus === 'pending' && (
-        <Hint>We’re reviewing your brand. Partners can join once it’s approved and your tracking is verified.</Hint>
+        <Hint>
+          {status.trackingInstalled
+            ? 'In review. We’ll email you when your brand is approved.'
+            : 'Next step: set up tracking. We approve your brand after that.'}
+        </Hint>
       )}
       <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 20 }}>
         <Button onClick={onFinish} disabled={finishing}>

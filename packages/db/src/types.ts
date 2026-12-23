@@ -1625,6 +1625,75 @@ export type PaypalEnvironment = 'live' | 'sandbox';
 
 /** A brand's own PayPal REST app (migration 20261022010000). Credentials
  *  for one deployment: never exported. */
+export type BrandStripeConnectionStatus = 'active' | 'invalid' | 'disconnected';
+
+/** A hosted brand's own Stripe account, used to pay its partners
+ *  (migration 20261209120000; docs/brand-stripe-payouts.md). */
+export interface BrandStripeConnectionRow {
+  id: string;
+  tenantId: string;
+  /** Sealed restricted key, bound to this tenant and row. Null once
+   *  disconnected. */
+  keyEnc: string | null;
+  keyPreview: string;
+  keyVersion: number;
+  stripeAccountId: string;
+  country: string | null;
+  defaultCurrency: string | null;
+  livemode: boolean;
+  accountEndpointId: string | null;
+  accountEndpointSecretEnc: string | null;
+  connectEndpointId: string | null;
+  connectEndpointSecretEnc: string | null;
+  webhookError: string | null;
+  /** The admin confirmed funds are held back in Stripe; null = payouts
+   *  not yet switched on. */
+  balanceConfirmedAt: Date | null;
+  /** Most sent in a calendar month (UTC), default currency, Stripe's
+   *  integer form. pg returns bigint as a string. Null: no cap. */
+  monthlyCapMinor: string | number | null;
+  /** Month (YYYY-MM) the admins were last told the cap held payouts. */
+  capNotifiedFor: string | null;
+  status: BrandStripeConnectionStatus;
+  lastError: string | null;
+  lastErrorAt: Date | null;
+  connectedByAdminId: string | null;
+  connectedAt: Date;
+  verifiedAt: Date | null;
+  disconnectedAt: Date | null;
+  updatedAt: Date;
+}
+
+/** A hosted brand's TEST-mode Stripe key and what a test run showed
+ *  (migration 20261211120000). Nothing that pays a payout reads it. */
+export interface BrandStripeSandboxRow {
+  id: string;
+  tenantId: string;
+  keyEnc: string;
+  keyPreview: string;
+  stripeAccountId: string;
+  country: string | null;
+  defaultCurrency: string | null;
+  accountEndpointId: string | null;
+  accountEndpointSecretEnc: string | null;
+  connectEndpointId: string | null;
+  connectEndpointSecretEnc: string | null;
+  webhookError: string | null;
+  /** The test connected account the admin onboards. */
+  testAccountId: string | null;
+  testAccountReady: boolean;
+  testTransferId: string | null;
+  testTransferAt: Date | null;
+  testTransferError: string | null;
+  /** Stripe delivered an event for the last test transfer. */
+  transferEventAt: Date | null;
+  /** Stripe delivered account.updated for the test account. */
+  accountEventAt: Date | null;
+  connectedByAdminId: string | null;
+  connectedAt: Date;
+  updatedAt: Date;
+}
+
 export interface PaypalConnectionRow {
   id: string;
   tenantId: string;

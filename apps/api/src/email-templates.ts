@@ -270,6 +270,35 @@ const PAYPAL_ITEM_OUTCOME: Record<string, string> = {
   not_sent: 'not sent',
 };
 
+/** Brand admins: Pay with Stripe (brand-stripe.ts) stopped sending.
+ *  `key_refused`: Stripe no longer accepts the key. `cap_reached`: the
+ *  monthly cap held payouts back. */
+export function brandStripeAttentionEmail(opts: {
+  brandName: string | null;
+  kind: 'key_refused' | 'cap_reached';
+  /** key_refused: what Stripe said. cap_reached: the cap, formatted. */
+  detail: string | null;
+  settingsUrl: string;
+}): EmailTemplate {
+  const subject =
+    opts.kind === 'key_refused' ? 'Stripe payouts are paused: your Stripe key was refused' : 'Stripe payouts held: monthly cap reached';
+  const body =
+    opts.kind === 'key_refused'
+      ? [
+          `Stripe refused the restricted key OpenPartner uses to pay your partners from your Stripe account, so those payouts are paused.`,
+          ...(opts.detail ? [``, `Stripe said: ${opts.detail}`] : []),
+          ``,
+          `Nothing was lost and nothing is paid twice: payouts already started wait, and resume when you save a new key for the same Stripe account. Create one in Stripe (Developers, API keys, Create restricted key) with the permissions listed in Settings, then paste it there.`,
+        ]
+      : [
+          `Payouts to your partners from your Stripe account reached the monthly cap you set${opts.detail ? ` (${opts.detail})` : ''}, so some were not sent.`,
+          ``,
+          `They stay approved and go out with the first run next month. To send them sooner, raise or remove the cap in Settings and run payouts again.`,
+        ];
+  const text = [brandTeamGreeting(opts.brandName), ``, ...body, ``, `Pay with Stripe settings:`, ``, opts.settingsUrl].join('\n');
+  return { subject, text, html: wrap(text, opts.settingsUrl, 'Open settings') };
+}
+
 /** Brand admins: a PayPal Payouts batch needs a look (paypal-payouts.ts):
  *  items that didn't go through or wait to be claimed, a batch PayPal
  *  refused, or one OpenPartner can't settle on its own. */
@@ -527,8 +556,9 @@ export function brandApprovedEmail(
       ? [
           `Good news — ${brandName} has been approved on OpenPartner. Your`,
           `partner links now redirect. Partners can join once your tracking is`,
-          `verified: install the tracking script, then send a test click from`,
-          `Tracking health.`,
+          `verified: send a test click from Tracking health and link it to a`,
+          `customer, with the tracking script, a Stripe checkout or a conversion`,
+          `call.`,
         ]
       : [
           `Good news — ${brandName} has been approved on OpenPartner. Your`,
@@ -659,6 +689,33 @@ export function opsBrandNeedsReviewEmail(
     `  Brand:  ${brandName}`,
     `  Slug:   ${slug}`,
     `  Admin:  ${adminEmail}`,
+    ``,
+    `Approve or reject it in the ops console:`,
+    ``,
+    reviewUrl,
+  ].join('\n');
+  return { subject, text, html: wrap(text, reviewUrl, 'Review brand') };
+}
+
+/** Platform ops: a brand in review has a program and verified tracking, so
+ *  the wait is now ours (brand-ready-for-review.ts). */
+export function opsBrandReadyForReviewEmail(
+  brandName: string,
+  slug: string,
+  adminEmails: string[],
+  reviewUrl: string,
+): EmailTemplate {
+  const subject = `[Review] ${brandName} (${slug}) finished setup: waiting on approval`;
+  const text = [
+    `${brandName} has finished every setup step and is waiting on your approval:`,
+    ``,
+    `  Brand:     ${brandName}`,
+    `  Slug:      ${slug}`,
+    `  Admin:     ${adminEmails.length ? adminEmails.join(', ') : '(none on file)'}`,
+    `  Program:   created`,
+    `  Tracking:  verified`,
+    ``,
+    `The brand has been told it is in review and will hear by email.`,
     ``,
     `Approve or reject it in the ops console:`,
     ``,
@@ -1123,6 +1180,8 @@ export function brandSetupReminderEmail(opts: {
   dashboardUrl: string;
   unsubscribeUrl: string;
   pendingReview: boolean;
+  /** The tracking step is among `missing`. */
+  trackingOpen: boolean;
 }): EmailTemplate {
   const left = opts.missing.length;
   const subject =
@@ -1142,7 +1201,9 @@ export function brandSetupReminderEmail(opts: {
     ``,
     ...(opts.pendingReview
       ? [
-          `Your brand is still in our review queue. You can finish all of this now, and it goes live the moment you're approved.`,
+          opts.trackingOpen
+            ? `Your brand is still in our review queue. We approve a brand once its tracking is verified, so do the test click first.`
+            : `Your brand is still in our review queue. You can finish all of this now, and it goes live the moment you're approved.`,
           ``,
         ]
       : []),
@@ -1190,7 +1251,7 @@ export function trackingRequiredNoticeEmail(opts: {
     `  - New partners can't join your programs. Partners you already have keep their links and earnings.`,
     ...(opts.listed ? [`  - Your programs are hidden from the OpenPartner marketplace.`] : []),
     ``,
-    `To verify, install the tracking script on your site, then send a test click from Tracking health. It takes a few minutes:`,
+    `To verify, send a test click from Tracking health and link it to a customer. The tracking script on your site does that, and so does a Stripe checkout or a conversion call from your server. It takes a few minutes:`,
     ``,
     opts.trackingHealthUrl,
     ``,

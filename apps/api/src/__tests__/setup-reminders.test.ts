@@ -243,7 +243,9 @@ describe.skipIf(skipIntegration)('brand setup reminders', () => {
     expect(msg.subject).toContain('Finish setting up');
     expect(msg.headers?.['List-Unsubscribe']).toMatch(/^<http:\/\/localhost:5673\/api\/email\/unsubscribe\?t=/);
     expect(msg.headers?.['List-Unsubscribe-Post']).toBe('List-Unsubscribe=One-Click');
-    expect(msg.text).toContain('review queue'); // pending brand is told it goes live on approval
+    // A pending brand with tracking open is told approval waits on it.
+    expect(msg.text).toContain('review queue. We approve a brand once its tracking is verified');
+    expect(msg.text).toContain('script, Stripe checkout or API');
 
     // Immediately again: nothing (step 2 waits 4 days after step 1).
     mailer.sent.length = 0;

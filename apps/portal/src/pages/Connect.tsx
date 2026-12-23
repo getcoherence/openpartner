@@ -19,6 +19,10 @@ interface ConnectStatus {
   detailsSubmitted?: boolean;
   requirementsDue?: boolean;
   requirementsDueBy?: string | null;
+  /** The brand pays from its own Stripe: pick a country first, from the
+   *  ones it can pay. */
+  countryRequired?: boolean;
+  countries?: string[];
 }
 
 export function ConnectPage({ principal }: { principal: Principal }) {
@@ -106,7 +110,9 @@ export function ConnectPage({ principal }: { principal: Principal }) {
           status.error ??
           (rejectedByStripe(start.error)
             ? `Stripe can't set up payouts for the country you chose. Check it's where you're based, or contact ${programName}.`
-            : start.error) ??
+            : unavailable(start.error)
+              ? `Stripe payouts are unavailable right now. ${programName} has been told.`
+              : start.error) ??
           update.error
         }
       />
@@ -136,6 +142,35 @@ export function ConnectPage({ principal }: { principal: Principal }) {
           </div>
           <Button onClick={() => start.mutate()} disabled={!country || start.isPending}>
             {start.isPending ? 'Preparing…' : 'Set up payouts'}
+          </Button>
+        </Card>
+      ) : !s?.connected && s?.countryRequired ? (
+        <Card>
+          <div style={{ fontSize: 15, fontWeight: 500, marginBottom: 6 }}>Connect an account</div>
+          <div style={{ fontSize: 13, color: theme.textMuted, marginBottom: 16, maxWidth: 560 }}>
+            You'll be redirected to Stripe's hosted onboarding. Once you've finished,
+            {' '}{programName} will transfer approved commissions directly to your balance.
+          </div>
+          <div style={{ maxWidth: 320, marginBottom: 8 }}>
+            <Label htmlFor="connect-country">Country you're based in</Label>
+            <Select id="connect-country" autoComplete="country" value={country} onChange={(e) => setCountry(e.target.value)}>
+              <option value="" disabled>
+                Select a country
+              </option>
+              {countries
+                .filter((o) => (s.countries ?? []).includes(o.code))
+                .map((o) => (
+                  <option key={o.code} value={o.code}>
+                    {o.name}
+                  </option>
+                ))}
+            </Select>
+          </div>
+          <div style={{ fontSize: 12.5, color: theme.textMuted, marginBottom: 16 }}>
+            Not listed? {programName} pays you another way. Add your details under Payout details.
+          </div>
+          <Button onClick={() => start.mutate()} disabled={!country || start.isPending}>
+            {start.isPending ? 'Preparing…' : 'Connect Stripe'}
           </Button>
         </Card>
       ) : !s?.connected ? (
@@ -192,6 +227,11 @@ export function ConnectPage({ principal }: { principal: Principal }) {
 /** Stripe refused to create the account, e.g. for an unsupported country. */
 function rejectedByStripe(error: unknown): boolean {
   return error instanceof ApiError && (error.detail as { error?: string } | undefined)?.error === 'stripe_account_rejected';
+}
+
+/** The brand's own Stripe key isn't working; nothing the partner can fix. */
+function unavailable(error: unknown): boolean {
+  return error instanceof ApiError && (error.detail as { error?: string } | undefined)?.error === 'stripe_payouts_unavailable';
 }
 
 function ChecklistItem({ label, ok }: { label: string; ok: boolean }) {
