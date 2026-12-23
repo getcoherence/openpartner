@@ -21,3 +21,4 @@ coverage
 
 # Stripe App build output (stripe apps upload)
 stripe-app/.build/
+.aider*
