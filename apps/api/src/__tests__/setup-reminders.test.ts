@@ -99,7 +99,7 @@ async function seedProgram(tenantId: string): Promise<void> {
 
 async function completeSetup(tenantId: string): Promise<void> {
   await seedProgram(tenantId);
-  await db(TABLES.Tenant).where({ id: tenantId }).update({ couponIntegrationVerifiedAt: new Date() });
+  await db(TABLES.Tenant).where({ id: tenantId }).update({ couponIntegrationVerifiedAt: new Date(), logoUrl: 'https://cdn.test/logo.png' });
 }
 
 async function makeOperator(role: 'admin' | 'support'): Promise<string> {
@@ -185,11 +185,11 @@ afterAll(async () => {
 // ---------------------------------------------------------------------------
 
 describe.skipIf(skipIntegration)('brand setup checklist', () => {
-  it('lists what a fresh brand still has to do; partners only once approved', async () => {
+  it('lists what a fresh brand still has to do; a logo only in review, partners only once approved', async () => {
     const b = await seedBrand({ ageDays: 3 });
     let setup = (await brandSetupFor(db, [b.id])).get(b.id)!;
     expect(setup.complete).toBe(false);
-    expect(setup.steps.map((s) => s.key)).toEqual(['program', 'tracking']); // not on Network, not approved
+    expect(setup.steps.map((s) => s.key)).toEqual(['program', 'logo', 'tracking']); // not on Network, not approved
 
     await db(TABLES.Tenant).where({ id: b.id }).update({ approvalStatus: 'approved' });
     setup = (await brandSetupFor(db, [b.id])).get(b.id)!;

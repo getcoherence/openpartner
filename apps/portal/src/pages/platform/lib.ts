@@ -20,6 +20,7 @@ export interface PlatformBrand {
   id: string;
   slug: string;
   displayName: string;
+  logoUrl: string | null;
   approvalStatus: ApprovalStatus;
   status: BrandStatus;
   approvalReason: string | null;
@@ -525,8 +526,10 @@ export async function papi<T = unknown>(
   init: Omit<RequestInit, 'body'> & { body?: unknown } = {},
 ): Promise<T> {
   const headers = new Headers(init.headers);
+  // A File goes as it is, under its own type.
+  const isFile = init.body instanceof Blob;
   if (init.body !== undefined && !headers.has('content-type')) {
-    headers.set('content-type', 'application/json');
+    headers.set('content-type', isFile ? (init.body as Blob).type : 'application/json');
   }
   const res = await fetch(`/api${path}`, {
     ...init,
@@ -535,8 +538,8 @@ export async function papi<T = unknown>(
     body:
       init.body === undefined
         ? undefined
-        : typeof init.body === 'string'
-          ? init.body
+        : typeof init.body === 'string' || isFile
+          ? (init.body as string | Blob)
           : JSON.stringify(init.body),
   });
   if (!res.ok) {
@@ -562,6 +565,8 @@ export function friendlyPlatformError(err: unknown): string {
       return 'Your operator account is read-only — ask an admin to make this change.';
     case 'not_an_operator':
       return 'This account isn’t an OpenPartner operator.';
+    case 'brand_has_logo':
+      return 'That brand has added its own logo. Refresh to see it.';
     case 'setup_complete':
       return 'That brand has finished setup — nothing to remind them about.';
     case 'profile_complete':

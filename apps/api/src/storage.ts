@@ -223,6 +223,17 @@ export function newUploadKey(prefix: string, ext: string): string {
   return `${prefix}/${randomBytes(16).toString('hex')}.${ext}`;
 }
 
+/** Store a brand's logo file and return its public URL. The caller stamps it
+ *  on the tenant. Throws UploadError for a file we don't take. */
+export async function storeLogo(tenantId: string, rawContentType: string | string[] | undefined, body: Buffer): Promise<string> {
+  // byteLength, not length: CodeQL doesn't treat the callers' Buffer.isBuffer as a
+  // guard, and flags a .length read here as array/string type confusion.
+  const { contentType, ext } = validateImageUpload(rawContentType, body.byteLength);
+  const key = newUploadKey(`tenants/${tenantId}/logos`, ext);
+  await getStorage().put(key, body, { contentType });
+  return getStorage().publicUrl(key);
+}
+
 export class UploadError extends Error {
   constructor(public code: string, message: string) {
     super(message);

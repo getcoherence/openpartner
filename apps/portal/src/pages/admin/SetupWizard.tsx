@@ -1,6 +1,6 @@
 /**
- * First-run setup for a new hosted brand: program, commission, tracking,
- * marketplace, plan, then a recap that hands off to the dashboard.
+ * First-run setup for a new hosted brand: program, logo, commission,
+ * marketplace, plan, tracking, then a recap that hands off to the dashboard.
  *
  * Every step saves through the routes the rest of the portal uses (programs,
  * /config/onboarding, tracking health, billing), so the dashboard checklist
@@ -31,6 +31,7 @@ import { commissionExample } from '../../lib/commission-example.js';
 import { TestClickPanel, testClickErrorMessage } from './TrackingHealth.js';
 import { KeysPanel, StripeAppCard } from './Integrations.js';
 import { signOutOfWorkspace } from '../../lib/sign-out.js';
+import { IMAGE_ACCEPT, readImage, siteImages, type PickedImage } from '../../lib/site-images.js';
 
 // ---------------------------------------------------------------------------
 // What the wizard reads
@@ -53,6 +54,8 @@ interface OnboardingStatus {
   networkConnected: boolean;
   networkListingSkipped?: boolean;
   trackingInstalled?: boolean;
+  /** Absent on an API that doesn't ask for a logo. */
+  logoSet?: boolean;
   approvalStatus?: 'pending' | 'approved' | 'rejected';
   /** Absent on an API that predates the wizard. */
   wizard?: SetupWizardStatus;
@@ -69,6 +72,7 @@ interface WizardProgram {
   recruiterCommissionPercent?: string | null;
   shareOnNetwork: boolean;
   marketplaceDescription: string | null;
+  marketplaceCoverUrl?: string | null;
   createdAt: string;
 }
 
@@ -115,13 +119,16 @@ export function SetupWizardGate({ enabled, children }: { enabled: boolean; child
 // Steps
 // ---------------------------------------------------------------------------
 
-/** Canonical step numbers: what `wizard.step` counts, whatever steps show. */
-type StepId = 'program' | 'commission' | 'tracking' | 'marketplace' | 'plan';
+type StepId = 'program' | 'logo' | 'commission' | 'tracking' | 'marketplace' | 'plan';
+/** Canonical step numbers: what `wizard.step` counts, whatever steps show.
+ *  The logo step has none: whether it is done is whether there is a logo, so
+ *  a brand that got past it before it existed is still asked. */
 // Tracking is last: it is the step we approve a brand on, and the one that
 // can take a developer a day.
-const STEP_NUMBER: Record<StepId, number> = { program: 1, commission: 2, marketplace: 3, plan: 4, tracking: 5 };
+const STEP_NUMBER: Record<Exclude<StepId, 'logo'>, number> = { program: 1, commission: 2, marketplace: 3, plan: 4, tracking: 5 };
 const STEP_LABEL: Record<StepId, string> = {
   program: 'Program',
+  logo: 'Logo',
   commission: 'Commission',
   tracking: 'Tracking',
   marketplace: 'Marketplace',
@@ -131,7 +138,7 @@ const STEP_LABEL: Record<StepId, string> = {
 const DEFAULT_RULE: SubRule = { trigger: 'every', type: 'percent', value: 20, recurring: true };
 const DEFAULT_RECRUITER_PERCENT = '10';
 
-function saveStep(id: StepId, extra: Record<string, unknown> = {}) {
+function saveStep(id: keyof typeof STEP_NUMBER, extra: Record<string, unknown> = {}) {
   return api('/config/onboarding', { method: 'POST', body: { wizardStep: STEP_NUMBER[id], ...extra } });
 }
 
@@ -222,10 +229,12 @@ export function SetupWizardPage() {
     null;
 
   const b = billing.data;
+  const listable = !whiteLabel && !!status.data?.networkConnected;
   const steps: StepId[] = [
     'program',
+    'logo',
     'commission',
-    ...(!whiteLabel && status.data?.networkConnected ? (['marketplace'] as const) : []),
+    ...(listable ? (['marketplace'] as const) : []),
     ...(b && b.mode !== 'selfhost' && b.plan !== 'enterprise' ? (['plan'] as const) : []),
     'tracking',
   ];
@@ -236,10 +245,12 @@ export function SetupWizardPage() {
   const saved = wizard?.step ?? 0;
   const resumeAt: StepId | 'recap' = !program
     ? 'program'
-    : checkout === 'cancelled' && steps.includes('plan')
-      ? 'plan'
-      : (steps.find((s) => STEP_NUMBER[s] > (checkout === 'success' ? Math.max(saved, STEP_NUMBER.plan) : saved)) ??
-        (required && !verified ? 'tracking' : 'recap'));
+    : status.data?.logoSet === false
+      ? 'logo'
+      : checkout === 'cancelled' && steps.includes('plan')
+        ? 'plan'
+        : (steps.find((s) => s !== 'logo' && STEP_NUMBER[s] > (checkout === 'success' ? Math.max(saved, STEP_NUMBER.plan) : saved)) ??
+          (required && !verified ? 'tracking' : 'recap'));
   const current = at ?? resumeAt;
   const index = current === 'recap' ? steps.length : steps.indexOf(current);
 
@@ -251,6 +262,9 @@ export function SetupWizardPage() {
     ]);
   const next = async () => {
     await refresh();
+    // Opened on the logo step, a brand may have done the steps after it
+    // already (before a logo was asked for): resumeAt now knows where to go.
+    if (current === 'logo' && at === null) return;
     setAt(fromRecap ? 'recap' : (steps[index + 1] ?? 'recap'));
     setFromRecap(false);
   };
@@ -294,6 +308,7 @@ export function SetupWizardPage() {
             {current !== 'recap' && <Stepper steps={steps.map((s) => STEP_LABEL[s])} current={index} compact={isMobile} />}
             <Card>
               {current === 'program' && <ProgramStep program={program} onDone={next} />}
+              {current === 'logo' && program && <LogoStep program={program} withCover={listable} onBack={back} onDone={next} />}
               {current === 'commission' && program && (
                 <CommissionStep
                   program={program}
@@ -322,7 +337,7 @@ export function SetupWizardPage() {
                   program={program}
                   status={status.data!}
                   billing={b ?? null}
-                  listed={steps.includes('marketplace')}
+                  listed={listable}
                   awaitingCheckout={checkout === 'success'}
                   onEdit={(s) => {
                     setFromRecap(true);
@@ -483,7 +498,180 @@ function ProgramStep({ program, onDone }: { program: WizardProgram | null; onDon
 }
 
 // ---------------------------------------------------------------------------
-// 2. Commission
+// 2. Logo
+// ---------------------------------------------------------------------------
+
+/**
+ * The brand's logo (required), and a cover for its marketplace card. A brand
+ * with no logo yet is offered what its own site has. Nothing is saved until
+ * Continue, like every other step.
+ */
+function LogoStep({
+  program,
+  withCover,
+  onBack,
+  onDone,
+}: {
+  program: WizardProgram;
+  /** Covers only show on the marketplace. */
+  withCover: boolean;
+  onBack?: () => void;
+  onDone: () => Promise<void>;
+}) {
+  const qc = useQueryClient();
+  const { logoUrl } = useBrand();
+  const [logo, setLogo] = useState<PickedImage | null>(null);
+  const [cover, setCover] = useState<PickedImage | 'removed' | null>(null);
+
+  const [looking] = useState(!logoUrl);
+  const site = useQuery({
+    queryKey: ['site-images', program.id, program.destinationUrl],
+    queryFn: () => siteImages(program.id),
+    enabled: looking,
+    staleTime: Infinity,
+    retry: false,
+  });
+  const found = looking ? site.data : undefined;
+  const host = URL.canParse(program.destinationUrl) ? new URL(program.destinationUrl).host : 'your site';
+
+  const newLogo = logo ?? (logoUrl ? null : (found?.logo ?? null));
+  const savedCover = program.marketplaceCoverUrl ?? null;
+  const newCover = cover === 'removed' ? null : (cover ?? (savedCover ? null : (found?.cover ?? null)));
+  const coverSrc = cover === 'removed' ? null : (newCover?.src ?? savedCover);
+
+  const save = useMutation({
+    mutationFn: async () => {
+      // The logo goes last: having one is what marks this step done.
+      if (withCover && newCover) {
+        const { url } = await api<{ url: string }>('/uploads/program-cover', { method: 'POST', body: newCover.file });
+        await api(`/programs/${program.id}`, { method: 'PATCH', body: { marketplaceCoverUrl: url } });
+      } else if (withCover && cover === 'removed' && savedCover) {
+        await api(`/programs/${program.id}`, { method: 'PATCH', body: { marketplaceCoverUrl: null } });
+      }
+      if (newLogo) await api('/uploads/logo', { method: 'POST', body: newLogo.file });
+    },
+    onSuccess: async () => {
+      await Promise.all(
+        ['program-settings', 'public-branding', 'session-home'].map((key) => qc.invalidateQueries({ queryKey: [key] })),
+      );
+      await onDone();
+    },
+  });
+
+  const logoSrc = newLogo?.src ?? logoUrl;
+  const searching = looking && site.isPending;
+  return (
+    <>
+      <StepTitle>{withCover ? 'Logo and cover image' : 'Logo'}</StepTitle>
+      <ImageField
+        label="Logo"
+        src={logoSrc}
+        onPick={setLogo}
+        frame={{ width: 72, height: 72, objectFit: 'contain' }}
+        hint={
+          logo || logoUrl
+            ? 'Square works best. PNG, JPEG or WebP, up to 2 MB.'
+            : searching
+              ? `Looking for your logo on ${host}…`
+              : found?.logo
+                ? `From ${host}. Not right? Upload another.`
+                : `We couldn’t find one on ${host}. Upload a PNG, JPEG or WebP, up to 2 MB.`
+        }
+      />
+      {withCover && (
+        <ImageField
+          label="Cover image (optional)"
+          src={coverSrc}
+          onPick={setCover}
+          onRemove={() => setCover('removed')}
+          frame={{ width: '100%', aspectRatio: '3 / 1', objectFit: 'cover' }}
+          hint={
+            coverSrc
+              ? 'Runs across the top of your marketplace card. 1500×500 works best.'
+              : 'Without one, your marketplace card gets a banner in your logo’s colors.'
+          }
+        />
+      )}
+      <ErrorBanner error={save.error ? errorText(save.error) : null} />
+      <Footer onBack={onBack} onNext={() => save.mutate()} disabled={!logoSrc} busy={save.isPending} />
+    </>
+  );
+}
+
+function ImageField({
+  label,
+  src,
+  frame,
+  hint,
+  onPick,
+  onRemove,
+}: {
+  label: string;
+  src: string | null;
+  frame: { width: number | string; height?: number; aspectRatio?: string; objectFit: 'contain' | 'cover' };
+  hint: string;
+  onPick: (image: PickedImage) => void;
+  onRemove?: () => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const { objectFit, ...box } = frame;
+  return (
+    <div style={{ marginBottom: 18 }}>
+      <Label>{label}</Label>
+      {src && (
+        <div
+          style={{
+            ...box,
+            boxSizing: 'border-box',
+            overflow: 'hidden',
+            // White in both themes: the marketplace shows logos on white.
+            background: '#fff',
+            border: `1px solid ${theme.border}`,
+            borderRadius: theme.radiusSm,
+            marginBottom: 8,
+          }}
+        >
+          <img src={src} alt={`${label} preview`} style={{ width: '100%', height: '100%', objectFit, display: 'block' }} />
+        </div>
+      )}
+      <input
+        ref={input}
+        type="file"
+        accept={IMAGE_ACCEPT}
+        aria-label={`Upload: ${label}`}
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (!file) return;
+          readImage(file).then(
+            (image) => {
+              setProblem(null);
+              onPick(image);
+            },
+            (err: Error) => setProblem(err.message),
+          );
+        }}
+      />
+      <div style={{ display: 'flex', gap: 8 }}>
+        <Button variant="secondary" size="sm" onClick={() => input.current?.click()}>
+          {src ? 'Replace' : 'Upload'}
+        </Button>
+        {src && onRemove && (
+          <Button variant="ghost" size="sm" onClick={onRemove}>
+            Remove
+          </Button>
+        )}
+      </div>
+      <Hint>{hint}</Hint>
+      {problem && <ErrorBanner error={problem} />}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Commission
 // ---------------------------------------------------------------------------
 
 /** The program's rule when it is the one simple rule this step edits. */
@@ -656,7 +844,7 @@ function ExampleRow({ label, value, strong }: { label: string; value: string; st
 }
 
 // ---------------------------------------------------------------------------
-// 5. Tracking
+// 6. Tracking
 // ---------------------------------------------------------------------------
 
 type TrackingMethod = 'script' | 'stripe' | 'api';
@@ -854,7 +1042,7 @@ function sendErrorText(err: unknown): string {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Marketplace
+// 4. Marketplace
 // ---------------------------------------------------------------------------
 
 function MarketplaceStep({
@@ -920,7 +1108,7 @@ function MarketplaceStep({
 }
 
 // ---------------------------------------------------------------------------
-// 4. Plan
+// 5. Plan
 // ---------------------------------------------------------------------------
 
 /** Mirrors the API's checkoutTrialEnd: Checkout carries the rest of the
@@ -1119,6 +1307,14 @@ function Recap({
       <StepTitle>You’re set up</StepTitle>
       <div style={{ display: 'flex', flexDirection: 'column' }}>
         {program && <RecapRow label="Program" value={program.name} detail={program.destinationUrl} onEdit={() => onEdit('program')} />}
+        {program && (
+          <RecapRow
+            label={listed ? 'Logo and cover' : 'Logo'}
+            value={status.logoSet === false ? 'Missing' : listed && program.marketplaceCoverUrl ? 'Logo and cover added' : 'Logo added'}
+            tone={status.logoSet === false ? 'todo' : undefined}
+            onEdit={() => onEdit('logo')}
+          />
+        )}
         {program && <RecapRow label="Commission" value={commission} onEdit={() => onEdit('commission')} />}
         {program && <RecapRow label="Recruiter commission" value={recruiter} onEdit={() => onEdit('commission')} />}
         <RecapRow

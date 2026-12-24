@@ -21,7 +21,7 @@ import type { AddressInfo } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { ulid } from 'ulid';
 import { TABLES } from '@openpartner/db';
@@ -40,6 +40,7 @@ const { db } = await import('../db.js');
 const { createApp } = await import('../app.js');
 const { createApiKeyRow } = await import('../auth.js');
 const { encryptSecret } = await import('../crypto.js');
+const { createPlatformAdminSession, PLATFORM_ADMIN_SESSION_COOKIE } = await import('../platform-admin-sessions.js');
 
 const skipIntegration = !process.env.DATABASE_URL || process.env.INTEGRATION === 'skip';
 const app = createApp({ enableLogger: false });
@@ -251,5 +252,58 @@ describe.skipIf(skipIntegration)('POST /uploads/logo pushes the new logo', () =>
     expect(res.body.logoUrl).toMatch(/^https:\/\/cdn\.example\.test\/uploads\/tenants\//);
     expect(beats).toHaveLength(1);
     expect(beats[0]!.body.logoUrl).toBe(res.body.logoUrl);
+  });
+});
+
+describe.skipIf(skipIntegration)('POST /platform-admin/brands/:id/logo', () => {
+  const PNG = Buffer.from('89504e470d0a1a0a', 'hex');
+  const operators: string[] = [];
+
+  async function operator(role: 'admin' | 'support'): Promise<string> {
+    const admin = { id: ulid(), email: `${role}-${ulid().slice(-8).toLowerCase()}@example.test`, name: 'Ops', role, createdAt: new Date(), revokedAt: null };
+    await db(TABLES.PlatformAdmin).insert(admin);
+    operators.push(admin.id);
+    return `${PLATFORM_ADMIN_SESSION_COOKIE}=${(await createPlatformAdminSession(db, admin)).plaintext}`;
+  }
+  const send = (cookie: string, body = PNG, type = 'image/png') =>
+    request(app).post(`/platform-admin/brands/${T.id}/logo`).set('Cookie', cookie).set('content-type', type).send(body);
+  const logoUrl = async () => (await db(TABLES.Tenant).where({ id: T.id }).first('logoUrl')).logoUrl as string | null;
+
+  afterEach(async () => {
+    await db(TABLES.PlatformAuditLog).where({ targetId: T.id }).del();
+    for (const id of operators.splice(0)) {
+      await db(TABLES.PlatformAdminSession).where({ platformAdminId: id }).del();
+      await db(TABLES.PlatformAdmin).where({ id }).del();
+    }
+  });
+
+  it('saves a logo for a brand with none, records who did it, and pushes it to the Network', async () => {
+    const res = await send(await operator('admin'));
+    expect(res.status).toBe(200);
+    expect(res.body.logoUrl).toMatch(/^https:\/\/cdn\.example\.test\/uploads\/tenants\//);
+    expect(await logoUrl()).toBe(res.body.logoUrl);
+    expect(beats.map((b) => b.body.logoUrl)).toEqual([res.body.logoUrl]);
+    const audit = await db(TABLES.PlatformAuditLog).where({ targetId: T.id });
+    expect(audit).toMatchObject([{ action: 'brand.logo_set', platformAdminId: operators[0], detail: { logoUrl: res.body.logoUrl } }]);
+  });
+
+  it('never replaces a logo the brand has', async () => {
+    await db(TABLES.Tenant).where({ id: T.id }).update({ logoUrl: 'https://cdn.example.test/own.png' });
+    const res = await send(await operator('admin'));
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe('brand_has_logo');
+    expect(await logoUrl()).toBe('https://cdn.example.test/own.png');
+    expect(beats).toEqual([]);
+  });
+
+  it('takes images only, and only from an operator who can write', async () => {
+    expect((await send('')).status).toBe(401);
+    expect((await send(await operator('support'))).status).toBe(403);
+    const cookie = await operator('admin');
+    expect((await send(cookie, Buffer.from('<svg/>'), 'image/svg+xml')).status).toBe(400);
+    expect(
+      (await request(app).post('/platform-admin/brands/nope/logo').set('Cookie', cookie).set('content-type', 'image/png').send(PNG)).status,
+    ).toBe(404);
+    expect(await logoUrl()).toBeNull();
   });
 });
