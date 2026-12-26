@@ -1,6 +1,6 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { Link, Navigate, Route, Routes, useLocation } from 'react-router';
 import { CalendarCheck, Globe, Inbox, Link2, LogOut, Megaphone, Menu, MessagesSquare, Network, Store, UserCog } from 'lucide-react';
 import { theme } from '../../theme.js';
 import { useIsMobile } from '../../lib/useMediaQuery.js';
@@ -25,9 +25,10 @@ import { CreatorBookingsPage } from './CreatorBookings.js';
 import { CreatorBookingReportPage } from './CreatorBookingReport.js';
 import { CreatorMessagesPage, CreatorThreadPage, useCreatorUnreadMessages } from './CreatorMessages.js';
 import { UnreadDot } from './conversation-shared.js';
-import { clearAttachmentCache } from './conversation-media.js';
 import { CreatorLocationPrompt, useCreatorLocationMissing } from './CreatorLocation.js';
 import { CreatorReviewBanners } from './CreatorReview.js';
+import { CreatorSetupGate } from './CreatorSetup.js';
+import { useCreatorSignOut } from './useCreatorSignOut.js';
 
 interface Whoami {
   creator: { id: string; name: string; email: string; handle: string | null; avatarUrl: string | null; bio: string | null } | null;
@@ -36,19 +37,15 @@ interface Whoami {
 export function CreatorShell() {
   const [auth, setAuth] = useState<{ loading: boolean; creator: Whoami['creator'] | null }>({ loading: true, creator: null });
   const location = useLocation();
-  const isMobile = useIsMobile();
-  const [drawerOpen, setDrawerOpen] = useState(false);
 
-  useEffect(() => {
-    creatorApi<Whoami>('/creators/whoami')
-      .then((r) => setAuth({ loading: false, creator: r.creator }))
-      .catch(() => setAuth({ loading: false, creator: null }));
-  }, []);
-
-  // Dismiss the drawer on navigation (tapping a nav link changes the route).
-  useEffect(() => {
-    setDrawerOpen(false);
-  }, [location.pathname]);
+  const readWhoami = useCallback(
+    () =>
+      creatorApi<Whoami>('/creators/whoami')
+        .then((r) => setAuth({ loading: false, creator: r.creator }))
+        .catch(() => setAuth({ loading: false, creator: null })),
+    [],
+  );
+  useEffect(() => void readWhoami(), [readWhoami]);
 
   if (auth.loading) {
     return <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: theme.bg, color: theme.textMuted }}>Loading…</div>;
@@ -57,14 +54,33 @@ export function CreatorShell() {
     return <Navigate to="/creator/login" state={{ from: location }} replace />;
   }
 
+  // Until their profile is finished, a new creator gets the setup steps in
+  // place of the portal. Its sidebar shows whoami's photo, new by then.
+  return (
+    <CreatorSetupGate onFinished={() => void readWhoami()}>
+      <CreatorPortal creator={auth.creator} />
+    </CreatorSetupGate>
+  );
+}
+
+function CreatorPortal({ creator }: { creator: NonNullable<Whoami['creator']> }) {
+  const location = useLocation();
+  const isMobile = useIsMobile();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  // Dismiss the drawer on navigation (tapping a nav link changes the route).
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [location.pathname]);
+
   return (
     <div style={{ display: 'flex', minHeight: '100vh', background: theme.bg }}>
       {isMobile ? (
         <CreatorMobileDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)}>
-          <CreatorSidebar creator={auth.creator} variant="drawer" />
+          <CreatorSidebar creator={creator} variant="drawer" />
         </CreatorMobileDrawer>
       ) : (
-        <CreatorSidebar creator={auth.creator} />
+        <CreatorSidebar creator={creator} />
       )}
       <main style={{ flex: 1, minWidth: 0, overflow: 'auto' }}>
         {isMobile && <CreatorMobileTopBar onMenu={() => setDrawerOpen(true)} />}
@@ -211,8 +227,7 @@ function CreatorMobileDrawer({ open, onClose, children }: { open: boolean; onClo
 }
 
 function CreatorSidebar({ creator, variant = 'sidebar' }: { creator: NonNullable<Whoami['creator']>; variant?: 'sidebar' | 'drawer' }) {
-  const nav = useNavigate();
-  const qc = useQueryClient();
+  const signOut = useCreatorSignOut();
   const isDrawer = variant === 'drawer';
   const unread = useCreatorUnreadMessages();
   return (
@@ -263,19 +278,7 @@ function CreatorSidebar({ creator, variant = 'sidebar' }: { creator: NonNullable
       <ThemeToggle labels style={{ marginTop: 14 }} />
 
       <button
-        onClick={async () => {
-          try {
-            await creatorApi('/creators/signout', { method: 'POST' });
-          } catch {
-            /* ignore */
-          }
-          // Conversation images are kept in memory; nobody else gets them.
-          clearAttachmentCache();
-          // Nor anything else read for this creator: the next one to sign
-          // in on this tab starts from nothing (rate history, bookings…).
-          qc.clear();
-          nav('/');
-        }}
+        onClick={() => void signOut()}
         style={{
           display: 'flex',
           alignItems: 'center',

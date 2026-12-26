@@ -69,12 +69,17 @@ async function decode(file: File): Promise<{ source: CanvasImageSource; width: n
  * side in its own format, or as a JPEG if that's still over the limit.
  * Redrawing is what drops a photo's metadata, so a photo the browser can't
  * redraw isn't sent. GIFs go as they are, since they may move.
+ *
+ * The limits are a message's; an upload with others passes its own.
  */
-export async function prepareImage(file: File): Promise<Blob> {
+export async function prepareImage(
+  file: File,
+  { maxSide = MAX_SIDE, maxBytes = MAX_IMAGE_BYTES }: { maxSide?: number; maxBytes?: number } = {},
+): Promise<Blob> {
   if (!IMAGE_TYPES.includes(file.type)) throw new ImageProblem('Only PNG, JPEG, WebP and GIF images can be sent.');
   const name = file.name || 'That image';
   if (file.type === 'image/gif') {
-    if (file.size > MAX_IMAGE_BYTES) throw new ImageProblem(`${name} is over 5 MB.`);
+    if (file.size > maxBytes) throw new ImageProblem(`${name} is over ${Math.round(maxBytes / (1024 * 1024))} MB.`);
     return file;
   }
   let picture: Awaited<ReturnType<typeof decode>>;
@@ -83,7 +88,7 @@ export async function prepareImage(file: File): Promise<Blob> {
   } catch {
     throw new ImageProblem(`${name} can’t be read. Try a PNG or JPEG.`);
   }
-  const scale = Math.min(1, MAX_SIDE / Math.max(picture.width, picture.height));
+  const scale = Math.min(1, maxSide / Math.max(picture.width, picture.height));
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(picture.width * scale));
   canvas.height = Math.max(1, Math.round(picture.height * scale));
@@ -95,7 +100,7 @@ export async function prepareImage(file: File): Promise<Blob> {
   ctx.drawImage(picture.source, 0, 0, canvas.width, canvas.height);
   picture.done();
   let blob = await toBlob(canvas, file.type, 0.9);
-  if (!blob || blob.size > MAX_IMAGE_BYTES) {
+  if (!blob || blob.size > maxBytes) {
     // A JPEG has no transparency: put it on white rather than black.
     const flat = document.createElement('canvas');
     flat.width = canvas.width;
@@ -108,7 +113,7 @@ export async function prepareImage(file: File): Promise<Blob> {
       blob = await toBlob(flat, 'image/jpeg', 0.85);
     }
   }
-  if (!blob || blob.size > MAX_IMAGE_BYTES) throw new ImageProblem(`${file.name || 'That image'} is too large to send.`);
+  if (!blob || blob.size > maxBytes) throw new ImageProblem(`${file.name || 'That image'} is too large to send.`);
   return blob;
 }
 

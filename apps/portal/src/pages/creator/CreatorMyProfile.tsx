@@ -165,7 +165,7 @@ export function CreatorPasswordCard({ pendingDeletion }: { pendingDeletion: bool
   );
 }
 
-function CreatorDangerZone({ email, pendingDeletionAt }: { email: string; pendingDeletionAt: string | null }) {
+export function CreatorDangerZone({ email, pendingDeletionAt }: { email: string; pendingDeletionAt: string | null }) {
   const qc = useQueryClient();
   const [confirmEmail, setConfirmEmail] = useState('');
   const [showForm, setShowForm] = useState(false);
