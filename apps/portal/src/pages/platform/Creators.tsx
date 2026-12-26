@@ -12,13 +12,16 @@ import {
   type PlatformOperator,
 } from './lib.js';
 
-type Filter = ApprovalStatus | 'all' | 'blocked' | 'incomplete' | 'imports';
+type Filter = ApprovalStatus | 'never_signed_in' | 'all' | 'blocked' | 'incomplete' | 'imports';
 
 const REVIEW_FILTERS: { key: Filter; label: string }[] = [
   { key: 'pending', label: 'Pending review' },
   { key: 'approved', label: 'Approved' },
   { key: 'rejected', label: 'Rejected' },
 ];
+
+/** Pending creators with nothing to review yet, on a Network that says so. */
+const NEVER_SIGNED_IN: { key: Filter; label: string } = { key: 'never_signed_in', label: 'Never signed in' };
 
 const OTHER_FILTERS: { key: Filter; label: string }[] = [
   { key: 'all', label: 'All' },
@@ -32,6 +35,9 @@ const hasImportConflict = (c: NetworkCreator) => (c.importConflicts ?? []).lengt
 function matches(c: NetworkCreator, f: Filter): boolean {
   switch (f) {
     case 'pending':
+      return c.reviewStatus === 'pending' && c.status !== 'blocked' && c.reviewQueue !== 'never_signed_in';
+    case 'never_signed_in':
+      return c.reviewQueue === 'never_signed_in';
     case 'approved':
     case 'rejected':
       return c.reviewStatus === f && c.status !== 'blocked';
@@ -87,7 +93,9 @@ function newSendKey(): string {
  * Every new creator waits here for review: brands and the public don't see
  * them (discovery, public profile, storefront) and they can't apply to
  * programs until approved. Messages show in the creator's portal and are
- * emailed by default. Blocking is the stronger, network-wide takedown that
+ * emailed by default. Those who never signed in and have an unfinished
+ * profile (mostly partners a brand added) are listed apart until they do
+ * either. Blocking is the stronger, network-wide takedown that
  * also signs them out. A brand removing a partner from just its own roster
  * is a separate, brand-level action.
  */
@@ -137,7 +145,7 @@ export function CreatorsPage({ operator }: { operator: PlatformOperator }) {
             }${emailed}.`
           : v.status === 'rejected'
             ? `${v.creator.name} rejected — hidden from brands and the public${emailed}.`
-            : `${v.creator.name} is back in the review queue — hidden until approved.`,
+            : `${v.creator.name} is on hold — hidden until approved.`,
       );
       void invalidate();
     },
@@ -175,7 +183,10 @@ export function CreatorsPage({ operator }: { operator: PlatformOperator }) {
   // A Network from before creator review has no review state to filter on.
   const reviewSupported = all.some((c) => c.reviewStatus !== undefined);
   const active: Filter = filter ?? (reviewSupported ? 'pending' : 'all');
-  const filters = reviewSupported ? [...REVIEW_FILTERS, ...OTHER_FILTERS] : OTHER_FILTERS;
+  const splitsQueue = all.some((c) => c.reviewQueue !== undefined);
+  const filters = reviewSupported
+    ? [...REVIEW_FILTERS, ...(splitsQueue ? [NEVER_SIGNED_IN] : []), ...OTHER_FILTERS]
+    : OTHER_FILTERS;
   const rows = all.filter((c) => matches(c, active));
   // The queue leads with creators who finished their profile: approving
   // them is what puts them in front of brands.
@@ -238,7 +249,11 @@ export function CreatorsPage({ operator }: { operator: PlatformOperator }) {
         <Card>Loading…</Card>
       ) : rows.length === 0 ? (
         <Card style={{ textAlign: 'center', color: theme.textDim, fontSize: 14, padding: '40px 24px' }}>
-          {active === 'pending' ? 'No creators waiting for review.' : `No ${active === 'all' ? '' : active} creators.`}
+          {active === 'pending'
+            ? 'No creators waiting for review.'
+            : active === 'never_signed_in'
+              ? 'No creators here.'
+              : `No ${active === 'all' ? '' : active} creators.`}
         </Card>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
