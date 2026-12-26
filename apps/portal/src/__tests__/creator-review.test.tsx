@@ -5,7 +5,8 @@
  *   - Ops console (/platform → Creators): the review queue opens on
  *     "Pending review", approves (emailing the creator by default), rejects,
  *     holds an approved creator, and sends a message (the English-only note
- *     prefilled on request). Read-only operators see no actions.
+ *     prefilled on request). Read-only operators see no actions. Pending
+ *     creators the Network marks 'never_signed_in' have their own filter.
  *   - Creator portal: unread messages from OpenPartner show until marked
  *     read; a complete profile waiting for (or refused) approval says so.
  *   - Applying: blocked up front while the profile awaits approval, and the
@@ -183,7 +184,7 @@ describe('ops console: creator review', () => {
         notifyCreator: false,
       }),
     );
-    expect(await screen.findByText('Ada is back in the review queue — hidden until approved.')).toBeTruthy();
+    expect(await screen.findByText('Ada is on hold — hidden until approved.')).toBeTruthy();
   });
 
   it('gives read-only operators no review or message actions', async () => {
@@ -221,6 +222,53 @@ describe('ops console: creator review', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show messages' }));
     expect(await screen.findByText('Please use English.')).toBeTruthy();
     expect(screen.getByText(/ops@example.test · emailed · read/)).toBeTruthy();
+  });
+
+  describe('creators who never signed in', () => {
+    const partner = { name: 'Bea', lastSignInAt: null, profileComplete: false, profileMissing: [{ field: 'bio', label: 'Write a bio' }], platforms: [] };
+    const listed = () => screen.queryAllByText(/^(Ada|Bea|Cy)$/).map((n) => n.textContent);
+    let creators: unknown[];
+
+    beforeEach(() => {
+      creators = [
+        creatorRow('ada', { name: 'Ada', reviewQueue: 'review' }),
+        creatorRow('bea', { ...partner, reviewQueue: 'never_signed_in' }),
+        creatorRow('cy', { name: 'Cy', reviewStatus: 'approved', reviewQueue: null }),
+      ];
+      routes['GET /platform-admin/creators'] = () => ({ status: 200, body: { creators } });
+    });
+
+    it('are out of Pending review and its count, under their own filter', async () => {
+      wrap('/platform/creators', '/platform/creators', <CreatorsPage operator={ADMIN} />);
+      expect(await screen.findByRole('button', { name: 'Pending review (1)' })).toBeTruthy();
+      expect(listed()).toEqual(['Ada']);
+      fireEvent.click(screen.getByRole('button', { name: 'Never signed in (1)' }));
+      expect(listed()).toEqual(['Bea']);
+      // Nobody is lost from the full list, and they can still be decided on.
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'All (3)' }));
+      expect(listed()).toEqual(['Ada', 'Bea', 'Cy']);
+    });
+
+    it('join Pending review on the next load after they sign in', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      wrap('/platform/creators', '/platform/creators', <CreatorsPage operator={ADMIN} />, qc);
+      await screen.findByRole('button', { name: 'Pending review (1)' });
+      creators[1] = creatorRow('bea', { ...partner, lastSignInAt: '2026-12-26T00:00:00.000Z', reviewQueue: 'review' });
+      await qc.invalidateQueries({ queryKey: ['platform-creators'] });
+      expect(await screen.findByRole('button', { name: 'Pending review (2)' })).toBeTruthy();
+      expect(listed()).toEqual(['Ada', 'Bea']);
+      fireEvent.click(screen.getByRole('button', { name: 'Never signed in (0)' }));
+      expect(screen.getByText('No creators here.')).toBeTruthy();
+    });
+
+    it('stay in Pending review on a Network that doesn’t split the queue', async () => {
+      creators = [creatorRow('ada', { name: 'Ada' }), creatorRow('bea', partner)];
+      wrap('/platform/creators', '/platform/creators', <CreatorsPage operator={ADMIN} />);
+      expect(await screen.findByRole('button', { name: 'Pending review (2)' })).toBeTruthy();
+      expect(listed()).toEqual(['Ada', 'Bea']);
+      expect(screen.queryByRole('button', { name: /Never signed in/ })).toBeNull();
+    });
   });
 
   it('falls back to the old view on a Network without review', async () => {

@@ -826,15 +826,17 @@ platformAdminRouter.get('/platform-admin/creators', requirePlatformAdmin, async 
   try {
     // The newest 500, plus every complete creator waiting for review in case
     // they're older (a held creator, or one buried under the many signups
-    // that never finish their profile). A Network that predates the review
-    // gate ignores the filters and the merge dedupes.
-    const [recent, pending] = await Promise.all([
+    // that never finish their profile), plus each half of the pending queue,
+    // so a brand adding hundreds of partners can't push the signups out. A
+    // Network that predates a filter ignores it and the merge dedupes.
+    const lists = await Promise.all([
       adminListCreators(networkUrl),
       adminListCreators(networkUrl, { review: 'pending', complete: true }),
+      adminListCreators(networkUrl, { queue: 'review' }),
+      adminListCreators(networkUrl, { queue: 'never_signed_in' }),
     ]);
-    const seen = new Set(recent.map((c) => c.id));
-    const creators = [...recent, ...pending.filter((c) => !seen.has(c.id))];
-    res.json({ creators });
+    const creators = new Map(lists.flat().map((c) => [c.id, c]));
+    res.json({ creators: [...creators.values()] });
   } catch (err) {
     res.status(502).json(networkErrorBody(err));
   }

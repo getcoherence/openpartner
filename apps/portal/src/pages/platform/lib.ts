@@ -183,6 +183,10 @@ export interface NetworkCreator {
   /** Brands and the public see the creator only once 'approved' (and
    *  complete). */
   reviewStatus?: ApprovalStatus;
+  /** Which half of the pending queue they're in: 'never_signed_in' has no
+   *  session yet and an unfinished profile, so there's nothing to review.
+   *  Null when in neither; absent on a Network that doesn't split it. */
+  reviewQueue?: 'review' | 'never_signed_in' | null;
   reviewedAt?: string | null;
   /** Internal note on the last decision. */
   reviewReason?: string | null;
