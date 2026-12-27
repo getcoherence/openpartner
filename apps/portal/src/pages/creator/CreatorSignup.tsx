@@ -13,8 +13,7 @@ import {
   useAuthProviders,
 } from '../auth/PasswordAuth.js';
 import { creatorApi, ApiError } from './creator-api.js';
-
-type HandleStatus = 'idle' | 'checking' | 'available' | 'taken';
+import { cleanHandle, useHandleStatus } from './useHandleStatus.js';
 
 /** The Google-verified-signup endpoints (routes/google-auth.ts). Throws
  *  Error(code). */
@@ -55,7 +54,7 @@ export function CreatorSignupPage() {
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [handle, setHandle] = useState('');
-  const [handleStatus, setHandleStatus] = useState<HandleStatus>('idle');
+  const handleStatus = useHandleStatus(handle);
   // Where the creator is based: the Network refuses countries it doesn't
   // serve, and Ukraine also needs the occupied-regions confirmation.
   const [country, setCountry] = useState('');
@@ -81,34 +80,6 @@ export function CreatorSignupPage() {
     setErr(null);
     await googleSignup('DELETE').catch(() => undefined);
   }
-
-  // Debounced handle availability lookup. Fires 350ms after the last
-  // keystroke; bails if handle is empty (it's optional) or too short.
-  // Network 404 / proxy error → silent idle so the form still works
-  // when the upstream endpoint isn't deployed yet.
-  useEffect(() => {
-    if (handle.length < 2) {
-      setHandleStatus('idle');
-      return;
-    }
-    setHandleStatus('checking');
-    const ctrl = new AbortController();
-    const t = setTimeout(async () => {
-      try {
-        const r = await creatorApi<{ available: boolean }>(
-          `/creators/handle-available?handle=${encodeURIComponent(handle)}`,
-          { signal: ctrl.signal },
-        );
-        setHandleStatus(r.available ? 'available' : 'taken');
-      } catch {
-        setHandleStatus('idle');
-      }
-    }, 350);
-    return () => {
-      clearTimeout(t);
-      ctrl.abort();
-    };
-  }, [handle]);
 
   const countryMissing = !country || (country === 'UA' && !outsideOccupiedRegions);
   const cannotSubmit = busy || handleStatus === 'taken' || handleStatus === 'checking' || countryMissing;
@@ -231,7 +202,7 @@ export function CreatorSignupPage() {
             name="handle"
             autoComplete="username"
             value={handle}
-            onChange={(e) => setHandle(e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''))}
+            onChange={(e) => setHandle(cleanHandle(e.target.value))}
             placeholder="ada"
             pattern="[a-zA-Z0-9_\-]{2,40}"
             style={{ ...inputStyle, fontFamily: theme.fontMono }}

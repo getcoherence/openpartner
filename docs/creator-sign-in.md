@@ -8,6 +8,9 @@ Network side: storage, throttles, deletion. This page covers the creator
 portal (`/creator/*` on the platform origin) and the Google round trip, which
 run here.
 
+What a creator with an unfinished profile sees after signing in is in
+[creator-setup.md](creator-setup.md).
+
 ## The rule
 
 A password or a Google ID token only **proves the address**. The Network

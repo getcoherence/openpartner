@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import { Check, CheckCircle2, Circle, Copy, ExternalLink, Plus, X } from 'lucide-react';
 import { AUDIENCE_SIZES, AUDIENCE_SIZE_LABELS, type AudienceSize } from '@openpartner/db';
@@ -9,6 +9,7 @@ import { VerifiedBadge } from './VerifiedBadge.js';
 import { CoverSourceLink, type CoverSource } from './PlatformMark.js';
 import { useUnsavedChanges } from './useUnsavedChanges.js';
 import { CountryTagInput } from './CountryTagInput.js';
+import { prepareImage } from '../pages/creator/conversation-media.js';
 
 /**
  * The Network profile editor: completeness checklist, basics, audience,
@@ -24,7 +25,7 @@ export interface NetworkProfileAdapter {
   profileKey: QueryKey;
   platformsKey: QueryKey;
   updateProfile: (body: Record<string, unknown>) => Promise<unknown>;
-  uploadAvatar: (file: File) => Promise<{ avatarUrl: string }>;
+  uploadAvatar: (file: Blob) => Promise<{ avatarUrl: string }>;
   /** The banner on the public profile and the marketplace storefront card.
    *  Absent → no cover field, and saves never send coverImageUrl. */
   uploadCover?: (file: File) => Promise<{ coverImageUrl: string }>;
@@ -78,7 +79,7 @@ export interface NetworkProfile {
 }
 
 /** Minimum bio length the Network's discovery bar requires. */
-const MIN_BIO_LENGTH = 40;
+export const MIN_BIO_LENGTH = 40;
 
 export type Platform =
   | 'tiktok'
@@ -132,7 +133,7 @@ export const VERIFIABLE: ReadonlySet<Platform> = new Set<Platform>(['youtube', '
 
 // Curated category list — covers the most-searched niches across
 // existing creator marketplaces. Brands filter on these in Tier 3.
-const CATEGORIES = [
+export const CATEGORIES = [
   'tech', 'business', 'finance', 'productivity', 'marketing', 'design',
   'lifestyle', 'fitness', 'health', 'beauty', 'fashion', 'food', 'travel',
   'gaming', 'music', 'art', 'photography', 'education', 'parenting',
@@ -432,7 +433,12 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
   );
 }
 
-function AvatarUploader({
+/** What the avatar upload takes, and the size a bigger photo is redrawn to:
+ *  phones save 3 to 8 MB. */
+const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+const MAX_AVATAR_SIDE = 1024;
+
+export function AvatarUploader({
   value,
   onChange,
   name,
@@ -443,9 +449,11 @@ function AvatarUploader({
   name: string;
   upload: NetworkProfileAdapter['uploadAvatar'];
 }) {
+  const input = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
   const upload = useMutation({
-    mutationFn: (file: File) => uploadAvatar(file),
+    mutationFn: async (file: File) =>
+      uploadAvatar(file.size > MAX_AVATAR_BYTES ? await prepareImage(file, { maxSide: MAX_AVATAR_SIDE, maxBytes: MAX_AVATAR_BYTES }) : file),
     onSuccess: (r) => {
       setError(null);
       onChange(r.avatarUrl);
@@ -456,12 +464,7 @@ function AvatarUploader({
   const onPick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
-    if (file.size > 2 * 1024 * 1024) {
-      setError('Image too large — max 2 MB.');
-      return;
-    }
-    upload.mutate(file);
+    if (file) upload.mutate(file);
   };
 
   return (
@@ -489,39 +492,20 @@ function AvatarUploader({
         )}
       </div>
       <div style={{ flex: 1 }}>
-        <label>
-          <input
-            type="file"
-            accept="image/jpeg,image/png,image/webp"
-            onChange={onPick}
-            style={{ display: 'none' }}
-            disabled={upload.isPending}
-          />
-          <span
-            style={{
-              display: 'inline-block',
-              padding: '6px 12px',
-              background: theme.surface,
-              border: `1px solid ${theme.border}`,
-              borderRadius: theme.radiusSm,
-              fontSize: 13,
-              color: theme.text,
-              cursor: upload.isPending ? 'wait' : 'pointer',
-              opacity: upload.isPending ? 0.6 : 1,
-            }}
-          >
-            {upload.isPending ? 'Uploading…' : value ? 'Replace' : 'Upload'}
-          </span>
-        </label>
+        <input ref={input} type="file" accept="image/jpeg,image/png,image/webp" aria-label="Photo" hidden onChange={onPick} />
+        <Button variant="secondary" size="sm" disabled={upload.isPending} onClick={() => input.current?.click()}>
+          {upload.isPending ? 'Uploading…' : value ? 'Replace' : 'Upload'}
+        </Button>
         {value && (
           <button
+            type="button"
             onClick={() => onChange('')}
             style={{ marginLeft: 8, background: 'transparent', border: 'none', color: theme.textMuted, fontSize: 12, cursor: 'pointer' }}
           >
             Remove
           </button>
         )}
-        <p style={{ fontSize: 12, color: theme.textMuted, margin: '6px 0 0' }}>PNG, JPEG, or WebP. Max 2 MB.</p>
+        <p style={{ fontSize: 12, color: theme.textMuted, margin: '6px 0 0' }}>PNG, JPEG, or WebP.</p>
         {error && <p style={{ fontSize: 12, color: theme.danger, margin: '4px 0 0' }}>{error}</p>}
       </div>
     </div>
@@ -672,7 +656,7 @@ function pickerStyle(busy: boolean): React.CSSProperties {
 }
 
 /** Toggle chips: any number of `options` on. */
-function Chips<T extends string>({
+export function Chips<T extends string>({
   options,
   selected,
   onChange,
@@ -1344,7 +1328,7 @@ function networkErrorBody(err: unknown): Record<string, unknown> | null {
 }
 
 /** Why the Network refused a platform's handle, for the creator. */
-function platformSaveError(err: unknown, label: string): string {
+export function platformSaveError(err: unknown, label: string): string {
   const body = networkErrorBody(err);
   if (body?.error === 'handle_wrong_platform') {
     const other = PLATFORMS.find((p) => p.kind === body.platform)?.label;
