@@ -1360,6 +1360,9 @@ export interface NetworkCreatorSummary {
   // Network that predates the review gate. ----
   /** Shown to brands and the public only once 'approved' (and complete). */
   reviewStatus?: CreatorReviewStatus;
+  /** Which half of the pending queue they're in; null when in neither.
+   *  Absent on a Network that doesn't split it. */
+  reviewQueue?: CreatorReviewQueue | null;
   reviewedAt?: string | null;
   /** The operator's internal note on the last decision. */
   reviewReason?: string | null;
@@ -1381,6 +1384,10 @@ export interface NetworkCreatorSummary {
 }
 
 export type CreatorReviewStatus = 'pending' | 'approved' | 'rejected';
+
+/** The Network's creator-review.ts reviewQueueOf: 'never_signed_in' is a
+ *  pending creator with no session yet and an unfinished profile. */
+export type CreatorReviewQueue = 'review' | 'never_signed_in';
 
 /** An operator's message to a creator, as the ops console sees it. */
 export interface NetworkCreatorMessage {
@@ -1409,16 +1416,16 @@ export interface NetworkImportConflict {
 }
 
 /** `review` narrows to one review state; `complete` to complete profiles
- *  (with review 'pending': the creators ready for review). A Network that
- *  predates creator review ignores both. */
+ *  (with review 'pending': the creators ready for review); `queue` to one
+ *  half of the pending queue. A Network that predates one ignores it. */
 export async function adminListCreators(
   networkUrl: string,
-  opts: { review?: CreatorReviewStatus; complete?: boolean } = {},
+  opts: { review?: CreatorReviewStatus; complete?: boolean; queue?: CreatorReviewQueue } = {},
 ): Promise<NetworkCreatorSummary[]> {
   const body = await callNetworkAdmin<{ creators: NetworkCreatorSummary[] }>(
     networkUrl,
     'GET',
-    `/admin/creators?limit=500${opts.review ? `&review=${opts.review}` : ''}${opts.complete ? '&complete=true' : ''}`,
+    `/admin/creators?limit=500${opts.review ? `&review=${opts.review}` : ''}${opts.complete ? '&complete=true' : ''}${opts.queue ? `&queue=${opts.queue}` : ''}`,
   );
   return body.creators ?? [];
 }

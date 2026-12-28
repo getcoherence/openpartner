@@ -5,7 +5,8 @@
  * public see them (the Network's creator-review.ts), and most never finish
  * their profile, which hides them anyway. So the alert is for creators who
  * are pending AND complete: approving them is what puts them in front of
- * brands, and nothing else would tell an operator they're waiting.
+ * brands, and nothing else would tell an operator they're waiting. All of
+ * them are on the console's "Pending review" tab, signed in or not.
  *
  * A creator is announced once when they're first ready, and again when they
  * edit their profile after an operator wrote to them: "please write your

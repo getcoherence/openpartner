@@ -159,7 +159,46 @@ describe.skipIf(skipIntegration)('GET /platform-admin/creators', () => {
     const res = await request(app).get('/platform-admin/creators').set('Cookie', op.cookie);
     expect(res.status).toBe(200);
     expect(res.body.creators.map((c: { id: string }) => c.id)).toEqual(['crt_new', 'crt_old', 'crt_held']);
-    expect(netCalls.map((c) => c.path).sort()).toEqual(['/admin/creators?limit=500', '/admin/creators?limit=500&review=pending&complete=true']);
+    expect(netCalls.map((c) => c.path).sort()).toEqual([
+      '/admin/creators?limit=500',
+      '/admin/creators?limit=500&queue=never_signed_in',
+      '/admin/creators?limit=500&queue=review',
+      '/admin/creators?limit=500&review=pending&complete=true',
+    ]);
+  });
+
+  it('adds both halves of the pending queue, so neither is lost past the newest page', async () => {
+    const op = await makeOperator('support');
+    const newest = creator('crt_partner', { profileComplete: false, reviewQueue: 'never_signed_in' });
+    const older = creator('crt_older_partner', { profileComplete: false, reviewQueue: 'never_signed_in' });
+    const signup = creator('crt_signup', { profileComplete: false, lastSignInAt: '2026-10-25T00:00:00.000Z', reviewQueue: 'review' });
+    netHandler = (call) => ({
+      status: 200,
+      body: {
+        creators: call.path.includes('queue=review')
+          ? [signup]
+          : call.path.includes('queue=never_signed_in')
+            ? [newest, older]
+            : call.path.includes('review=pending')
+              ? []
+              : [newest],
+      },
+    });
+    const res = await request(app).get('/platform-admin/creators').set('Cookie', op.cookie);
+    expect(res.status).toBe(200);
+    expect(res.body.creators.map((c: { id: string; reviewQueue: string }) => [c.id, c.reviewQueue])).toEqual([
+      ['crt_partner', 'never_signed_in'],
+      ['crt_signup', 'review'],
+      ['crt_older_partner', 'never_signed_in'],
+    ]);
+  });
+
+  it('lists everyone once from a Network that ignores the queue filter', async () => {
+    const op = await makeOperator('support');
+    netHandler = () => ({ status: 200, body: { creators: [creator('crt_a'), creator('crt_b', { profileComplete: false })] } });
+    const res = await request(app).get('/platform-admin/creators').set('Cookie', op.cookie);
+    expect(res.body.creators.map((c: { id: string }) => c.id)).toEqual(['crt_a', 'crt_b']);
+    expect(res.body.creators[0]).not.toHaveProperty('reviewQueue');
   });
 });
 
