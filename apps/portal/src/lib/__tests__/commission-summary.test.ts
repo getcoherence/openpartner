@@ -121,4 +121,45 @@ describe('renderCommissionSummary', () => {
     expect(renderCommissionSummary([{ trigger: 'every', type: 'fixed', value: 99.5, currency: 'EUR' }], null, 'INR')).toBe('€99.50');
     expect(renderCommissionSummary([{ trigger: 'every', type: 'percent', value: 20 }], null, 'INR')).toBe('20%');
   });
+
+  describe('rules limited to products', () => {
+    const PRO = { id: 'prod_pro', name: 'Pro' };
+    const TEAM = { id: 'prod_team', name: 'Team' };
+    const first = { trigger: 'first', eventType: 'invoice_paid', type: 'percent', value: 50 } as const;
+    const later = {
+      trigger: 'subsequent',
+      eventType: 'invoice_paid',
+      type: 'percent',
+      value: 10,
+      recurring: true,
+      recurringMonths: 12,
+    } as const;
+
+    it('names a shared list once, saying it covers every rule', () => {
+      expect(
+        renderCommissionSummary(
+          [{ ...first, products: [PRO, TEAM] }, { ...later, products: [TEAM, PRO] }],
+          { type: 'percent_off', value: 20, duration: 'repeating', durationInMonths: 3 },
+        ),
+      ).toBe(
+        '50% on first invoice + 10% recurring on every subsequent invoice for 12 months (both on Pro and Team only) — customers get 20% off for 3 months',
+      );
+      const lead = { trigger: 'every', eventType: 'lead', type: 'fixed', value: 5, products: [PRO] } as const;
+      expect(renderCommissionSummary([{ ...first, products: [PRO] }, { ...later, products: [PRO] }, { ...lead, products: [PRO] }])).toMatch(
+        / \(all on Pro only\)$/,
+      );
+    });
+
+    it('names them on each rule when the rules differ', () => {
+      expect(renderCommissionSummary([{ ...first, products: [PRO, TEAM] }, { ...later, products: [PRO] }])).toBe(
+        '50% on first invoice (Pro and Team only) + 10% recurring on every subsequent invoice (Pro only) for 12 months',
+      );
+      expect(renderCommissionSummary([{ ...first, products: [PRO] }, later])).toBe(
+        '50% on first invoice (Pro only) + 10% recurring on every subsequent invoice for 12 months',
+      );
+      expect(renderCommissionSummary([{ ...first, products: [] }, { ...later, products: [] }])).toBe(
+        '50% on first invoice (no products) + 10% recurring on every subsequent invoice (no products) for 12 months',
+      );
+    });
+  });
 });

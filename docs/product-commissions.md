@@ -106,7 +106,7 @@ Each rule row has a **Products** control: **All products** or **Only these produ
 
 The partner override screen warns about stages a new override leaves unpaid (`rulesLeftUnpaid`). That check counts products too: an override for Pro only leaves a program's Team rule unpaid.
 
-Summaries say which products a rule is limited to, for example "30% on every invoice (Pro and Team only)". That covers the portal, the partner portal, and the Network's `commissionDescription`.
+Summaries say which products a rule is limited to, for example "30% on every invoice (Pro and Team only)". When every rule on a program is limited to the same products, they are named once: "50% on first invoice + 10% recurring on every subsequent invoice for 12 months (both on Pro and Team only)". That covers the portal, the partner portal, and the Network's `commissionDescription`.
 
 ## The Network
 

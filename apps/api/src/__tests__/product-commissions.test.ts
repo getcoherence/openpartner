@@ -120,6 +120,14 @@ describe('the share a product-limited rule pays on', () => {
         },
       ]),
     ).toBe('20% recurring on every invoice (Pro, Team and 2 more only) for 12 months');
+    // The same products on every rule are named once, for all of them.
+    const pro = [{ id: 'prod_pro', name: 'Pro' }];
+    expect(
+      renderCommissionSummary([
+        { trigger: 'first', eventType: 'invoice_paid', type: 'percent', value: 50, products: pro },
+        { trigger: 'subsequent', eventType: 'invoice_paid', type: 'percent', value: 10, products: pro },
+      ]),
+    ).toBe('50% on first invoice + 10% on every subsequent invoice (both on Pro only)');
     // Present but unreadable pays on nothing (the engine fails closed), and says so.
     expect(renderCommissionSummary([{ trigger: 'every', type: 'percent', value: 30, products: [] }])).toBe('30% (no products)');
   });
