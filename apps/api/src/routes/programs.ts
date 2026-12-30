@@ -186,19 +186,23 @@ const marketplaceVideoUrlSchema = z
     return video.url;
   });
 
-/** Where this tenant's program covers are stored. A cover must be one we
- *  stored (POST /uploads/program-cover) — never an arbitrary third-party
- *  image hotlinked onto the public marketplace. */
-function programCoverPrefix(tenantId: string): string {
-  return getStorage().publicUrl(`tenants/${tenantId}/program-covers/`);
-}
+/** A program's marketplace images, and where each one is stored. */
+const PROGRAM_IMAGES = {
+  marketplaceCoverUrl: { folder: 'program-covers', hint: 'upload the cover via POST /uploads/program-cover' },
+  marketplaceLogoUrl: { folder: 'program-logos', hint: 'upload the logo via POST /uploads/program-logo' },
+} as const;
+const PROGRAM_IMAGE_FIELDS = ['marketplaceCoverUrl', 'marketplaceLogoUrl'] as const;
 
-function coverUrlProblem(tenantId: string, url: string | null | undefined) {
-  if (!url || url.startsWith(programCoverPrefix(tenantId))) return null;
-  return {
-    error: 'invalid_body',
-    detail: { fieldErrors: { marketplaceCoverUrl: ['upload the cover via POST /uploads/program-cover'] } },
-  };
+/** A program image must be one this tenant uploaded for that use, never an
+ *  arbitrary third-party image hotlinked onto the public marketplace. */
+function programImageProblem(
+  tenantId: string,
+  field: keyof typeof PROGRAM_IMAGES,
+  url: string | null | undefined,
+) {
+  const { folder, hint } = PROGRAM_IMAGES[field];
+  if (!url || url.startsWith(getStorage().publicUrl(`tenants/${tenantId}/${folder}/`))) return null;
+  return { error: 'invalid_body', detail: { fieldErrors: { [field]: [hint] } } };
 }
 
 /** Event types that correct a conversion (refunds, chargebacks, disputes,
@@ -281,6 +285,9 @@ export const createSchema = z.object({
   /** Banner for the marketplace card + detail page; must be this brand's
    *  upload from POST /uploads/program-cover. */
   marketplaceCoverUrl: z.string().trim().max(1000).nullable().optional(),
+  /** The program's own logo, shown instead of the brand's; must be this
+   *  brand's upload from POST /uploads/program-logo. */
+  marketplaceLogoUrl: z.string().trim().max(1000).nullable().optional(),
   /** YouTube / Vimeo / Loom link shown on the marketplace detail page. */
   marketplaceVideoUrl: marketplaceVideoUrlSchema.nullable().optional(),
   /** Curated category slugs (see PROGRAM_CATEGORIES). Validated against
@@ -332,6 +339,7 @@ export const updateSchema = z.object({
   shareOnNetwork: z.boolean().optional(),
   marketplaceDescription: z.string().max(4000).nullable().optional(),
   marketplaceCoverUrl: z.string().trim().max(1000).nullable().optional(),
+  marketplaceLogoUrl: z.string().trim().max(1000).nullable().optional(),
   marketplaceVideoUrl: marketplaceVideoUrlSchema.nullable().optional(),
   categories: z
     .array(z.string().refine((s) => PROGRAM_CATEGORY_SLUGS.has(s), { message: 'unknown category' }))
@@ -463,8 +471,10 @@ programsRouter.post('/programs', requireAuth, requireAdmin, async (req, res) => 
   const { db, tenantId } = tenantOf(req);
   const body = createSchema.safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'invalid_body', detail: body.error.flatten() });
-  const coverProblem = coverUrlProblem(tenantId, body.data.marketplaceCoverUrl);
-  if (coverProblem) return res.status(400).json(coverProblem);
+  for (const field of PROGRAM_IMAGE_FIELDS) {
+    const problem = programImageProblem(tenantId, field, body.data[field]);
+    if (problem) return res.status(400).json(problem);
+  }
 
   // Smart default: shareOnNetwork=true when the brand is on the Network so
   // the common case is "create campaign, immediately listed." Brand can opt
@@ -514,6 +524,7 @@ programsRouter.post('/programs', requireAuth, requireAdmin, async (req, res) => 
       shareOnNetwork,
       marketplaceDescription: body.data.marketplaceDescription ?? null,
       marketplaceCoverUrl: body.data.marketplaceCoverUrl || null,
+      marketplaceLogoUrl: body.data.marketplaceLogoUrl || null,
       marketplaceVideoUrl: body.data.marketplaceVideoUrl ?? null,
       categories: body.data.categories ?? [],
       partnersMayCustomizeCode: body.data.partnersMayCustomizeCode ?? false,
@@ -602,15 +613,16 @@ programsRouter.patch('/programs/:id', requireAuth, requireAdmin, async (req, res
   if (body.data.marketplaceDescription !== undefined) {
     patch.marketplaceDescription = body.data.marketplaceDescription;
   }
-  if (body.data.marketplaceCoverUrl !== undefined) {
-    const cover = body.data.marketplaceCoverUrl || null;
-    // Only a changed cover is checked, so an existing one stays saveable
+  for (const field of PROGRAM_IMAGE_FIELDS) {
+    if (body.data[field] === undefined) continue;
+    const url = body.data[field] || null;
+    // Only a changed image is checked, so an existing one stays saveable
     // even if the storage backend's public base has since moved.
-    if (cover !== existing.marketplaceCoverUrl) {
-      const coverProblem = coverUrlProblem(tenantId, cover);
-      if (coverProblem) return res.status(400).json(coverProblem);
+    if (url !== existing[field]) {
+      const problem = programImageProblem(tenantId, field, url);
+      if (problem) return res.status(400).json(problem);
     }
-    patch.marketplaceCoverUrl = cover;
+    patch[field] = url;
   }
   if (body.data.marketplaceVideoUrl !== undefined) patch.marketplaceVideoUrl = body.data.marketplaceVideoUrl;
   if (body.data.categories !== undefined) patch.categories = body.data.categories;

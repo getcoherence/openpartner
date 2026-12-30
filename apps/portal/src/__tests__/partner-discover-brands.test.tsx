@@ -137,6 +137,26 @@ describe('partner Discover', () => {
     await page.findByText('No matches for "nothing like it"');
   });
 
+  it('gives a featured program its own card beside its brand', async () => {
+    const pod = mixed.offerings[0]!;
+    const rest = mixed.offerings.slice(1);
+    routes['/network/discover/brands'] = () =>
+      json(200, {
+        brands: [{ ...mixed, featured: true }, solo],
+        featured: [
+          { ...mixed, kind: 'program', featured: true, programCount: 1, offerings: [pod] },
+          { ...mixed, kind: 'brand', featured: true, programCount: 2, offerings: rest },
+        ],
+      });
+    const page = renderDiscover();
+    await page.findByText('Podcast Pro');
+    expect(within(cardOf(page, 'Podcast Pro')).getByRole('link', { name: 'View & apply' }).getAttribute('href')).toBe(
+      '/t/acme/network/offerings/off_pod',
+    );
+    expect(page.getByText('Video Kit, Course Bundle')).toBeTruthy();
+    expect(page.getAllByText('Mixed Media')).toHaveLength(2);
+  });
+
   it('asks for the sort it shows', async () => {
     routes['/network/discover/brands'] = () => json(200, { brands: [solo] });
     const page = renderDiscover();

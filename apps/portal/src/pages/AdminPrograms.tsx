@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type CSSProperties } from 'react';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router';
 import { HelpCircle, Plus, Tag } from 'lucide-react';
@@ -70,6 +70,7 @@ interface Program {
   recruiterCommissionMonths?: number | null;
   marketplaceDescription: string | null;
   marketplaceCoverUrl?: string | null;
+  marketplaceLogoUrl?: string | null;
   marketplaceVideoUrl?: string | null;
   networkOfferingId: string | null;
   categories: string[];
@@ -444,6 +445,7 @@ function EditProgramDates({
   const { whiteLabel } = useBrand();
   const [shareOnNetwork, setShareOnNetwork] = useState(opened.shareOnNetwork);
   const [marketplaceDescription, setMarketplaceDescription] = useState(opened.marketplaceDescription);
+  const [logoUrl, setLogoUrl] = useState(opened.logoUrl);
   const [coverUrl, setCoverUrl] = useState(opened.coverUrl);
   const [videoUrl, setVideoUrl] = useState(opened.videoUrl);
   const [categories, setCategories] = useState(opened.categories);
@@ -465,6 +467,7 @@ function EditProgramDates({
         customerReward,
         shareOnNetwork,
         marketplaceDescription,
+        logoUrl,
         coverUrl,
         videoUrl,
         categories,
@@ -559,6 +562,8 @@ function EditProgramDates({
           onDescriptionChange={setMarketplaceDescription}
           categories={categories}
           onCategoriesChange={setCategories}
+          logoUrl={logoUrl}
+          onLogoChange={setLogoUrl}
           coverUrl={coverUrl}
           onCoverChange={setCoverUrl}
           videoUrl={videoUrl}
@@ -620,6 +625,7 @@ interface EditFields {
   customerReward: CustomerReward | null;
   shareOnNetwork: boolean;
   marketplaceDescription: string;
+  logoUrl: string | null;
   coverUrl: string | null;
   videoUrl: string;
   categories: string[];
@@ -641,6 +647,7 @@ function editFieldsOf(campaign: Program): EditFields {
     customerReward: campaign.customerReward,
     shareOnNetwork: campaign.shareOnNetwork,
     marketplaceDescription: campaign.marketplaceDescription ?? '',
+    logoUrl: campaign.marketplaceLogoUrl ?? null,
     coverUrl: campaign.marketplaceCoverUrl ?? null,
     videoUrl: campaign.marketplaceVideoUrl ?? '',
     categories: campaign.categories ?? [],
@@ -665,6 +672,7 @@ function editBody(f: EditFields): Record<string, unknown> {
     customerReward: f.customerReward,
     shareOnNetwork: f.shareOnNetwork,
     marketplaceDescription: f.marketplaceDescription.trim() || null,
+    marketplaceLogoUrl: f.logoUrl,
     marketplaceCoverUrl: f.coverUrl,
     marketplaceVideoUrl: f.videoUrl.trim() || null,
     categories: f.categories,
@@ -797,6 +805,7 @@ function CreateProgram({
   const [customerReward, setCustomerReward] = useState<CustomerReward | null>(null);
   const [shareOnNetwork, setShareOnNetwork] = useState(true);
   const [marketplaceDescription, setMarketplaceDescription] = useState('');
+  const [logoUrl, setLogoUrl] = useState<string | null>(null);
   const [coverUrl, setCoverUrl] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState('');
   const [categories, setCategories] = useState<string[]>([]);
@@ -838,6 +847,7 @@ function CreateProgram({
             networkEnabled && shareOnNetwork && marketplaceDescription.trim()
               ? marketplaceDescription.trim()
               : undefined,
+          marketplaceLogoUrl: networkEnabled && shareOnNetwork && logoUrl ? logoUrl : undefined,
           marketplaceCoverUrl: networkEnabled && shareOnNetwork && coverUrl ? coverUrl : undefined,
           marketplaceVideoUrl:
             networkEnabled && shareOnNetwork && videoUrl.trim() ? videoUrl.trim() : undefined,
@@ -879,6 +889,8 @@ function CreateProgram({
           onDescriptionChange={setMarketplaceDescription}
           categories={categories}
           onCategoriesChange={setCategories}
+          logoUrl={logoUrl}
+          onLogoChange={setLogoUrl}
           coverUrl={coverUrl}
           onCoverChange={setCoverUrl}
           videoUrl={videoUrl}
@@ -1224,6 +1236,8 @@ function MarketplaceFields({
   onDescriptionChange,
   categories,
   onCategoriesChange,
+  logoUrl,
+  onLogoChange,
   coverUrl,
   onCoverChange,
   videoUrl,
@@ -1235,6 +1249,8 @@ function MarketplaceFields({
   onDescriptionChange: (v: string) => void;
   categories: string[];
   onCategoriesChange: (v: string[]) => void;
+  logoUrl: string | null;
+  onLogoChange: (v: string | null) => void;
   coverUrl: string | null;
   onCoverChange: (v: string | null) => void;
   videoUrl: string;
@@ -1319,7 +1335,8 @@ function MarketplaceFields({
             Helps creators filter the marketplace. Pick the closest matches —
             don&rsquo;t tag every category, it dilutes filtering.
           </div>
-          <ProgramCoverField url={coverUrl} onChange={onCoverChange} />
+          <ProgramImageField image={PROGRAM_LOGO} url={logoUrl} onChange={onLogoChange} />
+          <ProgramImageField image={PROGRAM_COVER} url={coverUrl} onChange={onCoverChange} />
           <ProgramVideoField value={videoUrl} onChange={onVideoChange} />
         </div>
       )}
@@ -1334,15 +1351,49 @@ function videoLinkInvalid(value: string): boolean {
   return trimmed !== '' && parseVideoUrl(trimmed) === null;
 }
 
+interface ProgramImage {
+  label: string;
+  uploadPath: string;
+  help: string;
+  frame: CSSProperties;
+  fit: 'cover' | 'contain';
+}
+
+const PROGRAM_LOGO: ProgramImage = {
+  label: 'Program logo (optional)',
+  uploadPath: '/uploads/program-logo',
+  help: 'Square, for a product with its own logo. Without one, your brand logo shows.',
+  // White like the marketplace's own logo tiles.
+  frame: { width: 72, aspectRatio: '1 / 1', background: '#fff' },
+  fit: 'contain',
+};
+
+const PROGRAM_COVER: ProgramImage = {
+  label: 'Cover image (optional)',
+  uploadPath: '/uploads/program-cover',
+  help:
+    'A wide banner across the top of your marketplace card and program page. 1500×500 (3:1) works best; JPEG, PNG or WebP up to 2 MB. Without one, the card shows a banner made from your logo.',
+  frame: { maxWidth: 480, aspectRatio: '3 / 1', background: theme.surface2 },
+  fit: 'cover',
+};
+
 /**
- * Cover image for the marketplace card + program page. Uploads straight
- * away (POST /uploads/program-cover) but only attaches to the program on
- * Save, like every other field in the form.
+ * An image for the marketplace card + program page. Uploads straight away
+ * but only attaches to the program on Save, like every other field in the
+ * form.
  */
-function ProgramCoverField({ url, onChange }: { url: string | null; onChange: (v: string | null) => void }) {
+function ProgramImageField({
+  image,
+  url,
+  onChange,
+}: {
+  image: ProgramImage;
+  url: string | null;
+  onChange: (v: string | null) => void;
+}) {
   const [error, setError] = useState<string | null>(null);
   const upload = useMutation({
-    mutationFn: (file: File) => api<{ url: string }>('/uploads/program-cover', { method: 'POST', body: file }),
+    mutationFn: (file: File) => api<{ url: string }>(image.uploadPath, { method: 'POST', body: file }),
     onSuccess: (r) => {
       setError(null);
       onChange(r.url);
@@ -1367,26 +1418,25 @@ function ProgramCoverField({ url, onChange }: { url: string | null; onChange: (v
 
   return (
     <div style={{ marginTop: 16 }}>
-      <Label>Cover image (optional)</Label>
+      <Label>{image.label}</Label>
       {url && (
         <div
           style={{
-            maxWidth: 480,
-            aspectRatio: '3 / 1',
+            ...image.frame,
             borderRadius: 8,
             overflow: 'hidden',
             border: `1px solid ${theme.borderSubtle}`,
-            background: theme.surface2,
             marginBottom: 8,
           }}
         >
-          <img src={url} alt="Cover preview" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+          <img src={url} alt="Preview" style={{ width: '100%', height: '100%', objectFit: image.fit, display: 'block' }} />
         </div>
       )}
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
         <label style={{ display: 'inline-block' }}>
           <input
             type="file"
+            aria-label={image.label}
             accept="image/jpeg,image/png,image/webp"
             onChange={onPick}
             style={{ display: 'none' }}
@@ -1414,11 +1464,7 @@ function ProgramCoverField({ url, onChange }: { url: string | null; onChange: (v
           </Button>
         )}
       </div>
-      <div style={{ fontSize: 12, color: theme.textDim, marginTop: 4 }}>
-        A wide banner across the top of your marketplace card and program page. 1500×500
-        (3:1) works best; JPEG, PNG or WebP up to 2 MB. Without one, the card shows a banner
-        made from your logo.
-      </div>
+      <div style={{ fontSize: 12, color: theme.textDim, marginTop: 4 }}>{image.help}</div>
       {error && <div style={{ marginTop: 6, fontSize: 12, color: theme.danger }}>{error}</div>}
     </div>
   );

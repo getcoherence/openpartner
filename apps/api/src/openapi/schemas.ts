@@ -227,6 +227,7 @@ export const Program = z
     shareOnNetwork: z.boolean(),
     marketplaceDescription: z.string().nullable(),
     marketplaceCoverUrl: z.string().nullable(),
+    marketplaceLogoUrl: z.string().nullable(),
     marketplaceVideoUrl: z.string().nullable(),
     networkOfferingId: z.string().nullable(),
     blockedAt: tsNullable,

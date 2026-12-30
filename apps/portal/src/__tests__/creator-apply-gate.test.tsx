@@ -45,9 +45,9 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-function renderPage(profile: Record<string, unknown>) {
+function renderPage(profile: Record<string, unknown>, offering: Record<string, unknown> = OFFERING) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  qc.setQueryData(['creator-offering', 'off_1'], OFFERING);
+  qc.setQueryData(['creator-offering', 'off_1'], offering);
   qc.setQueryData(['creator-whoami'], { creator: { id: 'crt_1', handle: 'ada' } });
   qc.setQueryData(['creator-my-profile'], profile);
   return render(
@@ -91,5 +91,21 @@ describe('creator apply gate', () => {
     const page = renderPage({ profileComplete: true, profileChecklist: [] });
     fireEvent.click(page.getByRole('button', { name: 'Submit application' }));
     await waitFor(() => expect(page.getByText('My applications page')).toBeTruthy());
+  });
+});
+
+describe('program page heading', () => {
+  it('is the brand, unless the program has its own logo', () => {
+    const plain = renderPage({ profileComplete: true });
+    expect(plain.getByRole('link', { name: OFFERING.vendorName }).getAttribute('href')).toBe(
+      `/creator/vendors/${OFFERING.vendorId}`,
+    );
+    cleanup();
+
+    const own = renderPage({ profileComplete: true }, { ...OFFERING, title: 'Acme App', logoUrl: 'https://cdn.example.test/app.png' });
+    expect(own.getByRole('link', { name: `by ${OFFERING.vendorName}` }).getAttribute('href')).toBe(
+      `/creator/vendors/${OFFERING.vendorId}`,
+    );
+    expect(own.getByAltText('Acme App').getAttribute('src')).toBe('https://cdn.example.test/app.png');
   });
 });

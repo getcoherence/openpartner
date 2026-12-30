@@ -6,6 +6,8 @@
  *     program, as before;
  *   - search and filters show a brand when any program matches, and say how
  *     many do;
+ *   - a program featured on its own gets its own card, by its own name and
+ *     logo, next to its brand's;
  *   - an older Network without the brand feed still lists, grouped here;
  *   - the brand's page gives each program its own terms and status.
  */
@@ -170,6 +172,40 @@ describe('Discover', () => {
     routes['/marketplace/brands'] = () => json(200, { brands: [joined] });
     const page = renderDiscover();
     await page.findByText('✓ Active on 1');
+  });
+
+  it('gives a featured program its own card, first and under its own name', async () => {
+    const suite = program('off_suite', 'Acme Suite', { commissionRules: [pct(50, false)] });
+    const app = {
+      ...program('off_app', 'Acme App', { commissionRules: [pct(50, false)] }),
+      logoUrl: 'https://cdn.example.test/app.png',
+    };
+    const acme = { ...brand('vnd_acme', 'Acme', [app, suite]), vendorLogoUrl: 'https://cdn.example.test/acme.png', featured: true };
+    routes['/marketplace/brands'] = () =>
+      json(200, {
+        brands: [acme, solo],
+        featured: [
+          { ...acme, kind: 'program', programCount: 1, offerings: [app] },
+          { ...acme, kind: 'brand', programCount: 1, offerings: [suite] },
+        ],
+      });
+    const page = renderDiscover();
+
+    const card = cardOf(page, await page.findByText('Acme App').then(() => 'Acme App'));
+    expect(within(card).getByRole('link', { name: 'Acme App' }).getAttribute('href')).toBe('/creator/offerings/off_app');
+    expect(within(card).getByRole('link', { name: 'by Acme' }).getAttribute('href')).toBe('/creator/vendors/vnd_acme');
+    expect(within(card).getByAltText('Acme App').getAttribute('src')).toBe('https://cdn.example.test/app.png');
+    expect(within(card).getByText('Featured')).toBeTruthy();
+
+    // The brand keeps its own card, without the program shown beside it.
+    const brandCard = cardOf(page, 'Acme');
+    expect(within(brandCard).getByText('Acme Suite for teams.')).toBeTruthy();
+    expect(page.getAllByText('Featured')).toHaveLength(2);
+    expect(page.getAllByText(/ for teams\.$/).map((el) => el.textContent)).toEqual([
+      'Acme App for teams.',
+      'Acme Suite for teams.',
+      'Solo program for teams.',
+    ]);
   });
 
   it('groups the /offerings feed of a Network without the brand feed', async () => {

@@ -86,6 +86,8 @@ interface Offering {
   };
   /** Brand's banner; null = logo-wash fallback. */
   coverImageUrl?: string | null;
+  /** The program's own logo; null = the brand's. */
+  logoUrl?: string | null;
   /** YouTube / Vimeo / Loom player, built by the Network. */
   video?: OfferingVideo | null;
   createdAt: string;
@@ -269,28 +271,30 @@ function OfferingDetailBody({
 }: ApplyOrStatusProps) {
   const cats = offering.terms.categories ?? [];
   const lead = offering.description ? leadParagraph(offering.description) : null;
+  // Beside its own logo, a program (named in the page title) says whose it is.
+  const logoUrl = offering.logoUrl ?? offering.vendorLogoUrl ?? null;
   return (
     <>
       <ListingBanner
         coverUrl={offering.coverImageUrl}
-        logoUrl={offering.vendorLogoUrl}
+        logoUrl={logoUrl}
         style={{ borderRadius: theme.radiusMd, maxHeight: 280, width: '100%', marginBottom: 18 }}
       />
       <header style={{ display: 'flex', gap: 18, alignItems: 'flex-start', marginBottom: 18 }}>
-        <BrandMark logoUrl={offering.vendorLogoUrl ?? null} name={offering.vendorName} size={56} />
+        <BrandMark logoUrl={logoUrl} name={offering.logoUrl ? offering.title : offering.vendorName} size={56} />
         <div style={{ flex: 1, minWidth: 0 }}>
           <Link
             to={creatorPath(`/vendors/${offering.vendorId}`)}
             style={{
-              fontSize: 26,
-              fontWeight: 700,
+              fontSize: offering.logoUrl ? 18 : 26,
+              fontWeight: offering.logoUrl ? 600 : 700,
               color: theme.text,
               textDecoration: 'none',
               lineHeight: 1.15,
               display: 'block',
             }}
           >
-            {offering.vendorName}
+            {offering.logoUrl ? `by ${offering.vendorName}` : offering.vendorName}
           </Link>
           {lead && (
             <p

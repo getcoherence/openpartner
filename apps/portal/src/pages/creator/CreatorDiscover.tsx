@@ -16,10 +16,13 @@ import {
 import { PROGRAM_CATEGORIES, categoryLabel } from '@openpartner/db';
 import { ListingBanner, type OfferingVideo } from './ListingBanner.js';
 import {
+  cardKey,
   commissionLineOf,
+  discoverCards,
   groupByBrand,
   summarizeBrandTerms,
   type BrandEntry,
+  type BrandFeed,
   type VendorFields,
 } from './brand-summary.js';
 
@@ -70,10 +73,12 @@ interface OfferingListItem {
   terms: OfferingTerms;
   createdAt: string;
   myStatus: MyStatus;
-  /** Operator-featured brand — the Network lists these first. */
+  /** Operator-featured brand or program — the Network lists these first. */
   featured?: boolean;
   /** Brand's banner; null = logo-wash fallback. */
   coverImageUrl?: string | null;
+  /** The program's own logo; null = the brand's. */
+  logoUrl?: string | null;
   video?: OfferingVideo | null;
 }
 
@@ -89,7 +94,7 @@ type BrandListItem = BrandEntry<BrandProgram>;
 async function loadBrands(sort: 'newest' | 'popular'): Promise<BrandListItem[]> {
   const qs = sort === 'newest' ? '' : `&sort=${sort}`;
   try {
-    return (await creatorApi<{ brands: BrandListItem[] }>(`/marketplace/brands?limit=100${qs}`)).brands;
+    return discoverCards(await creatorApi<BrandFeed<BrandProgram>>(`/marketplace/brands?limit=100${qs}`));
   } catch (err) {
     if (!(err instanceof ApiError && err.status === 404)) throw err;
   }
@@ -429,9 +434,13 @@ export function CreatorDiscoverPage() {
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: 16 }}>
           {filtered.map(({ brand, matching }) =>
             brand.programCount === 1 ? (
-              <OfferingDiscoverCard key={brand.vendorId} offering={{ ...brand, ...brand.offerings[0]! }} />
+              <OfferingDiscoverCard
+                key={cardKey(brand)}
+                offering={{ ...brand, ...brand.offerings[0]! }}
+                asProgram={brand.kind === 'program'}
+              />
             ) : (
-              <BrandDiscoverCard key={brand.vendorId} brand={brand} matching={matching.length} />
+              <BrandDiscoverCard key={cardKey(brand)} brand={brand} matching={matching.length} />
             ),
           )}
         </div>
@@ -451,8 +460,13 @@ export function CreatorDiscoverPage() {
  * The full description lives on the offering detail page — only the
  * card truncates. Per-card height = 280px to fit ~3 lines of description
  * + chips + CTA without internal scroll on standard zooms.
+ *
+ * A brand's only program reads as the brand. `asProgram` (a program
+ * featured on its own) leads with the program's name and logo instead, and
+ * says whose it is.
  */
-function OfferingDiscoverCard({ offering: o }: { offering: OfferingListItem }) {
+function OfferingDiscoverCard({ offering: o, asProgram }: { offering: OfferingListItem; asProgram: boolean }) {
+  const logoUrl = (asProgram && o.logoUrl) || o.vendorLogoUrl;
   // Derive partner-side and customer-side strings independently so the
   // chip row can render them as TWO chips (one lead "you earn …", one
   // accent "customers get …") instead of a single mashed pill that's
@@ -478,12 +492,12 @@ function OfferingDiscoverCard({ offering: o }: { offering: OfferingListItem }) {
       }}
     >
       {/* Bleeds to the card edges over the Card's 20px padding. */}
-      <ListingBanner coverUrl={o.coverImageUrl} logoUrl={o.vendorLogoUrl} style={{ margin: '-20px -20px 14px' }} />
+      <ListingBanner coverUrl={o.coverImageUrl} logoUrl={logoUrl} style={{ margin: '-20px -20px 14px' }} />
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
-        <BrandMark logoUrl={o.vendorLogoUrl} name={o.vendorName} />
+        <BrandMark logoUrl={logoUrl} name={asProgram ? o.title : o.vendorName} />
         <div style={{ minWidth: 0, flex: 1 }}>
           <Link
-            to={creatorPath(`/vendors/${o.vendorId}`)}
+            to={creatorPath(asProgram ? `/offerings/${o.id}` : `/vendors/${o.vendorId}`)}
             style={{
               color: theme.text,
               fontSize: 15,
@@ -494,12 +508,18 @@ function OfferingDiscoverCard({ offering: o }: { offering: OfferingListItem }) {
               whiteSpace: 'nowrap',
             }}
           >
-            {o.vendorName}
+            {asProgram ? o.title : o.vendorName}
           </Link>
-          {o.vendorPartnerCount > 0 && (
-            <div style={{ color: theme.textDim, fontSize: 11 }}>
-              {o.vendorPartnerCount} partner{o.vendorPartnerCount === 1 ? '' : 's'}
-            </div>
+          {asProgram ? (
+            <Link to={creatorPath(`/vendors/${o.vendorId}`)} style={{ color: theme.textDim, fontSize: 11 }}>
+              by {o.vendorName}
+            </Link>
+          ) : (
+            o.vendorPartnerCount > 0 && (
+              <div style={{ color: theme.textDim, fontSize: 11 }}>
+                {o.vendorPartnerCount} partner{o.vendorPartnerCount === 1 ? '' : 's'}
+              </div>
+            )
           )}
         </div>
         {o.featured && <FeaturedPill />}
@@ -638,7 +658,7 @@ function BrandDiscoverCard({ brand, matching }: { brand: BrandListItem; matching
   );
 }
 
-/** Featured brands sort to the top of the feed — say so, rather than
+/** Featured cards sort to the top of the feed — say so, rather than
  *  leave the placement looking organic. */
 function FeaturedPill() {
   return (

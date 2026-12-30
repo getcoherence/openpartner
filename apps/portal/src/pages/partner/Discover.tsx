@@ -8,9 +8,12 @@ import { Button, Card, EmptyState, ErrorBanner, Input, Label, Page, Select } fro
 import { theme } from '../../theme.js';
 import { plainDescription } from '../../lib/description.js';
 import {
+  cardKey,
+  discoverCards,
   groupByBrand,
   summarizeBrandTerms,
   type BrandEntry,
+  type BrandFeed,
   type SummaryTerms,
   type VendorFields,
 } from '../creator/brand-summary.js';
@@ -34,7 +37,7 @@ type Sort = 'newest' | 'popular';
 async function loadBrands(sort: Sort): Promise<Brand[]> {
   const qs = sort === 'newest' ? '' : `&sort=${sort}`;
   try {
-    return (await api<{ brands: Brand[] }>(`/network/discover/brands?limit=100${qs}`)).brands;
+    return discoverCards(await api<BrandFeed<NetworkProgram>>(`/network/discover/brands?limit=100${qs}`));
   } catch (err) {
     if (!(err instanceof ApiError && err.status === 404)) throw err;
   }
@@ -109,9 +112,9 @@ export function DiscoverPage() {
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: 16 }}>
           {shown.map(({ brand, matching }) =>
             brand.programCount === 1 ? (
-              <ProgramCard key={brand.vendorId} brand={brand} program={brand.offerings[0]!} />
+              <ProgramCard key={cardKey(brand)} brand={brand} program={brand.offerings[0]!} />
             ) : (
-              <BrandCard key={brand.vendorId} brand={brand} matching={matching} />
+              <BrandCard key={cardKey(brand)} brand={brand} matching={matching} />
             ),
           )}
         </div>
@@ -182,7 +185,7 @@ function BrandLine({ brand }: { brand: Brand }) {
       {brand.vendorPartnerCount > 0 && (
         <> · {brand.vendorPartnerCount} partner{brand.vendorPartnerCount === 1 ? '' : 's'}</>
       )}
-      {/* Featured brands sort first; say so. */}
+      {/* Featured cards sort first; say so. */}
       {brand.featured && <span style={{ color: theme.accentText }}> · Featured</span>}
     </div>
   );

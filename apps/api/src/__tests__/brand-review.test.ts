@@ -705,18 +705,22 @@ describe.skipIf(skipIntegration)('marketplace featured placement (Network-proxie
     const put = await request(app)
       .put('/platform-admin/marketplace/featured')
       .set('Cookie', cookie)
-      .send({ vendors: [{ id: 'vnd_coh' }, { id: 'vnd_op', until }] });
+      .send({ items: [{ kind: 'brand', id: 'vnd_coh' }, { kind: 'program', id: 'off_app', until }] });
     expect(put.status).toBe(200);
-    const call = netCalls.find((c) => c.method === 'PUT' && c.path === '/admin/featured-vendors');
+    const items = [
+      { kind: 'brand', id: 'vnd_coh', until: null },
+      { kind: 'program', id: 'off_app', until },
+    ];
+    const call = netCalls.find((c) => c.method === 'PUT' && c.path === '/admin/featured');
     expect(call?.authorization).toBe('Bearer netadm_test_key_0123456789abcdef');
-    expect(call?.body).toEqual({ vendors: [{ id: 'vnd_coh', until: null }, { id: 'vnd_op', until }] });
+    expect(call?.body).toEqual({ items });
 
     const audit = await db(TABLES.PlatformAuditLog)
       .where({ action: 'marketplace.featured' })
       .orderBy('createdAt', 'desc')
       .first();
     expect(audit?.platformAdminEmail).toBe('ops@openpartner.test');
-    expect(audit?.detail).toEqual({ vendors: [{ id: 'vnd_coh', until: null }, { id: 'vnd_op', until }] });
+    expect(audit?.detail).toEqual({ items });
     await db(TABLES.PlatformAuditLog).where({ id: audit!.id }).del();
   });
 
@@ -726,14 +730,20 @@ describe.skipIf(skipIntegration)('marketplace featured placement (Network-proxie
     const dup = await request(app)
       .put('/platform-admin/marketplace/featured')
       .set('Cookie', admin)
-      .send({ vendors: [{ id: 'vnd_a' }, { id: 'vnd_a' }] });
+      .send({ items: [{ kind: 'brand', id: 'vnd_a' }, { kind: 'brand', id: 'vnd_a' }] });
     expect(dup.status).toBe(400);
+    // A console tab from before program featuring must not read as "clear it".
+    const old = await request(app)
+      .put('/platform-admin/marketplace/featured')
+      .set('Cookie', admin)
+      .send({ vendors: [{ id: 'vnd_a' }] });
+    expect(old.status).toBe(400);
 
     const support = await makeOperator('support');
     const res = await request(app)
       .put('/platform-admin/marketplace/featured')
       .set('Cookie', support)
-      .send({ vendors: [] });
+      .send({ items: [] });
     expect(res.status).toBe(403);
     expect(netCalls.filter((c) => c.method === 'PUT')).toHaveLength(0);
   });

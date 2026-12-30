@@ -550,8 +550,25 @@ function ProgramsSection({ brandId, canWrite }: { brandId: string; canWrite: boo
                 </div>
                 {/* Marketplace media — images are an easy way to slip spam
                     text past a text-only review, so show the cover itself. */}
-                {(p.marketplaceCoverUrl || p.marketplaceVideoUrl) && (
+                {(p.marketplaceLogoUrl || p.marketplaceCoverUrl || p.marketplaceVideoUrl) && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8, flexWrap: 'wrap' }}>
+                    {p.marketplaceLogoUrl && (
+                      <a href={p.marketplaceLogoUrl} target="_blank" rel="noopener noreferrer" title="Open program logo">
+                        <img
+                          src={p.marketplaceLogoUrl}
+                          alt="Program logo"
+                          style={{
+                            width: 50,
+                            height: 50,
+                            objectFit: 'contain',
+                            background: '#fff',
+                            borderRadius: 4,
+                            border: `1px solid ${theme.borderSubtle}`,
+                            display: 'block',
+                          }}
+                        />
+                      </a>
+                    )}
                     {p.marketplaceCoverUrl && (
                       <a href={p.marketplaceCoverUrl} target="_blank" rel="noopener noreferrer" title="Open cover image">
                         <img
