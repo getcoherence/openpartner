@@ -1212,17 +1212,23 @@ export async function adminReactivateVendor(networkUrl: string, vendorId: string
 // ---------- Marketplace featured placement (platform-ops console) ----------
 //
 // The Network decides what the marketplace lists, so featured placement is a
-// Vendor field there. GET /offerings sorts featured vendors' offerings first
-// and flags them `featured`; the public /marketplace page renders them in
-// their own section. The console reads state from adminListVendors.
+// field on its Vendor (a brand) and Offering (one program) rows, ranked in
+// one order. The public /marketplace page renders them in their own section.
+// The console reads state from adminListVendors.
 
-/** Replace the featured list. Order is display order; vendors left out are
- *  unfeatured. Throws NetworkAdminError `vendor_not_found` on an unknown id. */
-export async function adminSetFeaturedVendors(
-  networkUrl: string,
-  vendors: Array<{ id: string; until: string | null }>,
-): Promise<void> {
-  await callNetworkAdmin(networkUrl, 'PUT', '/admin/featured-vendors', { vendors });
+/** One featured placement: a brand (Network vendor id) or a single program
+ *  (Network offering id). */
+export interface FeaturedItem {
+  kind: 'brand' | 'program';
+  id: string;
+  until: string | null;
+}
+
+/** Replace the featured list. Order is display order; anything left out is
+ *  unfeatured. Throws NetworkAdminError `vendor_not_found` or
+ *  `offering_not_found` on an unknown id. */
+export async function adminSetFeatured(networkUrl: string, items: FeaturedItem[]): Promise<void> {
+  await callNetworkAdmin(networkUrl, 'PUT', '/admin/featured', { items });
 }
 
 /** Mirrors Tenant.approvalStatus onto the Network's Vendor.reviewStatus. */
@@ -1311,6 +1317,16 @@ export interface NetworkVendorSummary {
   /** ISO end of the placement; null = no end date. */
   featuredUntil?: string | null;
   publishedOfferingCount?: number;
+  /** Its published programs, and any featured one that no longer is.
+   *  Absent on a Network that predates featuring a single program. */
+  offerings?: Array<{
+    id: string;
+    title: string;
+    logoUrl: string | null;
+    published: boolean;
+    featuredRank: number | null;
+    featuredUntil: string | null;
+  }>;
 }
 
 export async function adminListVendors(networkUrl: string): Promise<NetworkVendorSummary[]> {

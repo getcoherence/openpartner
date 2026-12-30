@@ -144,6 +144,7 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   'POST /uploads/logo': 'Changed the logo',
   'POST /uploads/favicon': 'Changed the favicon',
   'POST /uploads/program-cover': 'Changed a program cover',
+  'POST /uploads/program-logo': 'Changed a program logo',
   'POST /uploads/brand-asset': 'Uploaded a brand image',
   'POST /brand-resources/images': 'Added a brand image',
   'POST /brand-resources/snippets': 'Added a text snippet',

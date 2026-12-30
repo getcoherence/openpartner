@@ -160,6 +160,11 @@ share and its source) are checked at commit, so a SQL restore that writes
 v1–v10 bundle restores with every new column null: no recruiters, no codes,
 no programs paying a share.
 
+`Program` rows carry `marketplaceLogoUrl` (schemaVersion 14, Dec 2026): the
+program's own logo on the marketplace, for a program that promotes a
+product with its own identity. A v1–v13 bundle's programs restore with it
+null and show the brand's logo.
+
 `Partner` rows carry `portalAccess` (schemaVersion 5, Oct 2026): whether
 the partner may sign in to the partner portal. A headless program turns it
 off so its customers can't, and a restored instance keeps them out too. A

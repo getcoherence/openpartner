@@ -81,6 +81,9 @@ export interface VendorFields {
 
 /** One brand with its programs: an entry of the Network's GET /marketplace/brands. */
 export interface BrandEntry<P> {
+  /** 'program' = a single program featured on its own, the only one in
+   *  `offerings`. Set on the feed's featured entries. */
+  kind?: 'brand' | 'program';
   vendorId: string;
   vendorName: string;
   vendorLogoUrl: string | null;
@@ -88,6 +91,25 @@ export interface BrandEntry<P> {
   featured: boolean;
   programCount: number;
   offerings: P[];
+}
+
+/** The Network's GET /marketplace/brands. `featured` holds the featured
+ *  brands and programs in the operator's order; a Network that predates
+ *  featuring a single program omits it and leads `brands` with its featured
+ *  brands. */
+export interface BrandFeed<P> {
+  brands: BrandEntry<P>[];
+  featured?: BrandEntry<P>[];
+}
+
+/** Discover's cards in order: what's featured, then every other brand. */
+export function discoverCards<P>({ brands, featured }: BrandFeed<P>): BrandEntry<P>[] {
+  return featured ? [...featured, ...brands.filter((b) => !b.featured)] : brands;
+}
+
+/** A brand can have its own card and one per featured program. */
+export function cardKey(entry: BrandEntry<{ id: string }>): string {
+  return entry.kind === 'program' ? entry.offerings[0]!.id : entry.vendorId;
 }
 
 /** An /offerings feed grouped by brand, in feed order: Discover's feed on a

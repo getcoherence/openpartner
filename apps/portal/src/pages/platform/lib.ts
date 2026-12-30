@@ -127,6 +127,7 @@ export interface PlatformProgram {
   deepLinkAllowedDomains: string | null;
   marketplaceDescription: string | null;
   marketplaceCoverUrl: string | null;
+  marketplaceLogoUrl: string | null;
   marketplaceVideoUrl: string | null;
   categories: string[];
   shareOnNetwork: boolean;
@@ -217,8 +218,17 @@ export interface NetworkCreatorMessage {
   readAt: string | null;
 }
 
-/** A Network vendor (brand) as the marketplace sees it. Featured fields are
- *  absent when the Network predates featured placement. */
+/** A program an operator can feature on its own. */
+export interface NetworkVendorProgram {
+  id: string;
+  title: string;
+  logoUrl: string | null;
+  published: boolean;
+  featuredRank: number | null;
+  featuredUntil: string | null;
+}
+
+/** A Network vendor (brand) as the marketplace sees it. */
 export interface NetworkVendor {
   id: string;
   displayName?: string;
@@ -231,9 +241,15 @@ export interface NetworkVendor {
   /** ISO end of the placement; null = no end date. */
   featuredUntil?: string | null;
   publishedOfferingCount?: number;
+  /** Its published programs, and any featured one that no longer is. Absent
+   *  when the Network predates featuring a single program. */
+  offerings?: NetworkVendorProgram[];
 }
 
+/** A featured placement: a brand (vendor id) or one program (offering id).
+ *  They share one order. */
 export interface FeaturedEntry {
+  kind: 'brand' | 'program';
   id: string;
   until: string | null;
 }

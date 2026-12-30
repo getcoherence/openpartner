@@ -900,6 +900,9 @@ export interface ProgramRow {
   /** Wide (≈3:1) banner for the marketplace card + detail page, uploaded
    *  via POST /uploads/program-cover. Null = logo-washed fallback banner. */
   marketplaceCoverUrl: string | null;
+  /** The program's own square logo, uploaded via POST /uploads/program-logo.
+   *  Null = the marketplace shows the brand's. */
+  marketplaceLogoUrl: string | null;
   /** Canonical YouTube / Vimeo / Loom URL (see program-video.ts), embedded
    *  on the marketplace detail page. */
   marketplaceVideoUrl: string | null;

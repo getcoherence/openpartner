@@ -1654,6 +1654,12 @@
               "null"
             ]
           },
+          "marketplaceLogoUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "marketplaceVideoUrl": {
             "type": [
               "string",
@@ -1716,6 +1722,7 @@
           "shareOnNetwork",
           "marketplaceDescription",
           "marketplaceCoverUrl",
+          "marketplaceLogoUrl",
           "marketplaceVideoUrl",
           "networkOfferingId",
           "blockedAt",
@@ -2094,6 +2101,13 @@
             ],
             "maxLength": 1000
           },
+          "marketplaceLogoUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 1000
+          },
           "marketplaceVideoUrl": {
             "type": [
               "string",
@@ -2263,6 +2277,13 @@
             "maxLength": 4000
           },
           "marketplaceCoverUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 1000
+          },
+          "marketplaceLogoUrl": {
             "type": [
               "string",
               "null"

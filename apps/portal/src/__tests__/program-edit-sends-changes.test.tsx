@@ -139,6 +139,27 @@ describe('saving the Edit campaign form', () => {
     await waitFor(() => expect(patches()).toEqual([{ partnersMayCustomizeCode: true }]));
   });
 
+  it('uploads a program logo and saves only that; removing it clears it', async () => {
+    const LOGO = 'https://cdn.example.test/tenants/t/program-logos/a.png';
+    vi.mocked(api).mockImplementation(async (path) => (path === '/uploads/program-logo' ? { url: LOGO } : {}));
+    renderPrograms({ ...PROGRAM, shareOnNetwork: true, marketplaceDescription: 'An app.' });
+    fireEvent.click(editButton());
+    fireEvent.change(screen.getByLabelText('Program logo (optional)'), {
+      target: { files: [new File(['x'], 'mark.png', { type: 'image/png' })] },
+    });
+    expect((await screen.findByAltText('Preview')).getAttribute('src')).toBe(LOGO);
+    fireEvent.click(save());
+    await waitFor(() => expect(patches()).toEqual([{ marketplaceLogoUrl: LOGO }]));
+    cleanup();
+
+    vi.mocked(api).mockClear();
+    renderPrograms({ ...PROGRAM, shareOnNetwork: true, marketplaceDescription: 'An app.', marketplaceLogoUrl: LOGO });
+    fireEvent.click(editButton());
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    fireEvent.click(save());
+    await waitFor(() => expect(patches()).toEqual([{ marketplaceLogoUrl: null }]));
+  });
+
   it('sends the recruiter share and its months together', async () => {
     renderPrograms({ ...PROGRAM, recruiterCommissionPercent: '10.00', recruiterCommissionMonths: 6 });
     fireEvent.click(editButton());

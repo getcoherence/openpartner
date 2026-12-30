@@ -63,6 +63,8 @@ export interface VendorTenantLink {
 
 const norm = (u: string): string => u.trim().replace(/\/+$/, '').toLowerCase();
 
+type VendorIdentity = Pick<NetworkVendorSummary, 'id' | 'instanceUrl'>;
+
 /**
  * Which Network vendors are our hosted brands. Matches each tenant's
  * network_membership (on THIS platform Network) to a vendor by vendorId,
@@ -73,10 +75,10 @@ const norm = (u: string): string => u.trim().replace(/\/+$/, '').toLowerCase();
  */
 export async function linkVendorsToTenants(
   networkUrl: string,
-  vendors: NetworkVendorSummary[],
+  vendors: VendorIdentity[],
 ): Promise<{ links: Map<string, VendorTenantLink>; checked: number; unmatched: number }> {
-  const byId = new Map<string, NetworkVendorSummary>(vendors.map((v) => [v.id, v]));
-  const byInstanceUrl = new Map<string, NetworkVendorSummary>(vendors.map((v) => [norm(v.instanceUrl), v]));
+  const byId = new Map<string, VendorIdentity>(vendors.map((v) => [v.id, v]));
+  const byInstanceUrl = new Map<string, VendorIdentity>(vendors.map((v) => [norm(v.instanceUrl), v]));
   const portalBase = norm(process.env.PORTAL_URL ?? '');
 
   // Privileged, cross-tenant read: every tenant (suspended included — a

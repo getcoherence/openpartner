@@ -121,6 +121,8 @@ async function seedEverything(): Promise<Seeded> {
     renewalsStayWithPartner: false,
     // Nor this (schemaVersion 13).
     couponsYieldToLinks: true,
+    // Nor this (schemaVersion 14).
+    marketplaceLogoUrl: 'https://cdn.example.test/tenants/x/program-logos/a.png',
   });
   await db(TABLES.PartnerProgram).insert({
     id: ulid(),
@@ -1024,8 +1026,27 @@ describe.skipIf(skipIntegration)('JSON round-trip', () => {
     expect(program.couponsYieldToLinks).toBe(false);
   }, 30_000);
 
-  it('exports at schemaVersion 13', () => {
-    expect(SCHEMA_VERSION).toBe(13);
+  it('accepts a v13 bundle — programs restore with no logo of their own', async () => {
+    const seeded = await seedEverything();
+    const v13 = await exportAll(db, TENANT);
+    v13[TABLES.Program] = (v13[TABLES.Program] as Record<string, unknown>[]).map(
+      ({ marketplaceLogoUrl: _dropped, ...row }) => row,
+    );
+    await wipe();
+
+    const app = createApp();
+    const ADMIN_KEY = process.env.ADMIN_API_KEY ?? 'op_test_admin_key_0123456789abcdef0123';
+    const viaRoute = await request(app)
+      .post('/import')
+      .set('Authorization', `Bearer ${ADMIN_KEY}`)
+      .send({ schemaVersion: 13, tables: v13 });
+    expect(viaRoute.status).toBe(200);
+    const program = await db(TABLES.Program).where({ id: seeded.programId }).first();
+    expect(program.marketplaceLogoUrl).toBeNull();
+  }, 30_000);
+
+  it('exports at schemaVersion 14', () => {
+    expect(SCHEMA_VERSION).toBe(14);
   });
 });
 

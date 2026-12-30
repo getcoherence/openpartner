@@ -111,7 +111,7 @@ import {
   adminRunStorefrontNudge,
   adminSendCreatorMessage,
   adminSetCreatorReview,
-  adminSetFeaturedVendors,
+  adminSetFeatured,
   adminSetVendorReview,
   adminUnblockCreator,
   adminVendorReviewQueue,
@@ -703,6 +703,7 @@ platformAdminRouter.get('/platform-admin/brands/:id/programs', requirePlatformAd
       'deepLinkAllowedDomains',
       'marketplaceDescription',
       'marketplaceCoverUrl',
+      'marketplaceLogoUrl',
       'marketplaceVideoUrl',
       'categories',
       'shareOnNetwork',
@@ -1039,17 +1040,19 @@ platformAdminRouter.get('/platform-admin/marketplace', requirePlatformAdmin, asy
 });
 
 const featuredSchema = z.object({
-  /** The whole featured list in display order; anything left out is
-   *  unfeatured. Mirrors the Network's PUT /admin/featured-vendors. */
-  vendors: z
+  /** The whole featured list in display order, brands and single programs
+   *  together; anything left out is unfeatured. Mirrors the Network's
+   *  PUT /admin/featured. */
+  items: z
     .array(
       z.object({
+        kind: z.enum(['brand', 'program']),
         id: z.string().min(1).max(64),
         until: offsetDateTime().nullable().optional(),
       }),
     )
     .max(24)
-    .refine((v) => new Set(v.map((x) => x.id)).size === v.length, { message: 'duplicate vendor id' }),
+    .refine((v) => new Set(v.map((x) => `${x.kind}:${x.id}`)).size === v.length, { message: 'duplicate item' }),
 });
 
 platformAdminRouter.put(
@@ -1061,9 +1064,9 @@ platformAdminRouter.put(
     if (!body.success) return res.status(400).json({ error: 'invalid_body', detail: body.error.flatten() });
     const networkUrl = networkOr503(res);
     if (!networkUrl) return;
-    const vendors = body.data.vendors.map((v) => ({ id: v.id, until: v.until ?? null }));
+    const items = body.data.items.map((i) => ({ kind: i.kind, id: i.id, until: i.until ?? null }));
     try {
-      await adminSetFeaturedVendors(networkUrl, vendors);
+      await adminSetFeatured(networkUrl, items);
     } catch (err) {
       if (err instanceof NetworkAdminError && err.code && err.status < 500) {
         return res.status(err.status).json({ error: err.code });
@@ -1074,7 +1077,7 @@ platformAdminRouter.put(
       actor: req.platformAdminActor!,
       action: 'marketplace.featured',
       targetType: 'platform',
-      detail: { vendors },
+      detail: { items },
     });
     res.json({ ok: true });
   },

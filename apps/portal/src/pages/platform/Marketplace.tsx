@@ -8,17 +8,25 @@ import {
   friendlyPlatformError,
   type FeaturedEntry,
   type NetworkVendor,
+  type NetworkVendorProgram,
   type PlatformOperator,
 } from './lib.js';
 
+/** The Network refuses a longer list. */
+const FEATURED_MAX = 24;
+
+/** A brand with more programs than this lists them folded. */
+const OPEN_PROGRAMS_MAX = 5;
+
 /**
- * Marketplace featured placement. Featured brands list above every other
- * program on the public /marketplace page (in their own section) and at the
- * top of creators' Discover feed, in the order set here.
+ * Marketplace featured placement. Featured brands and programs list above
+ * everything else on the public /marketplace page (in their own section)
+ * and at the top of creators' Discover feed, in the order set here. A
+ * featured program gets a card of its own, apart from its brand's.
  *
  * The Network owns marketplace listing, so this reads + writes its Vendor
- * rows through the ops API. Every change sends the whole featured list —
- * reordering is just a different order.
+ * and Offering rows through the ops API. Every change sends the whole
+ * featured list — reordering is just a different order.
  */
 export function MarketplacePage({ operator }: { operator: PlatformOperator }) {
   const qc = useQueryClient();
@@ -31,22 +39,20 @@ export function MarketplacePage({ operator }: { operator: PlatformOperator }) {
 
   const save = useMutation({
     mutationFn: (list: FeaturedEntry[]) =>
-      papi('/platform-admin/marketplace/featured', { method: 'PUT', body: { vendors: list } }),
+      papi('/platform-admin/marketplace/featured', { method: 'PUT', body: { items: list } }),
     onSettled: () => qc.invalidateQueries({ queryKey: ['platform-marketplace'] }),
   });
 
   const all = vendors.data?.vendors ?? [];
-  // A Network that predates featured placement omits the fields entirely.
-  const networkSupportsFeatured = all.length === 0 || all.some((v) => v.featuredRank !== undefined);
-  const featured = all
-    .filter((v) => v.featuredRank != null)
-    .sort((a, b) => (a.featuredRank ?? 0) - (b.featuredRank ?? 0));
-  const others = all
-    .filter((v) => v.featuredRank == null && isListed(v))
+  // A Network that predates featuring programs omits their list.
+  const networkSupportsFeatured = all.length === 0 || all.some((v) => v.offerings !== undefined);
+  const featured = placementsOf(all);
+  const listed = all
+    .filter((v) => isListed(v) && (v.featuredRank == null || programsOf(v).length > 1))
     .sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
 
-  const current: FeaturedEntry[] = featured.map((v) => ({ id: v.id, until: v.featuredUntil ?? null }));
-  const busy = save.isPending;
+  const current: FeaturedEntry[] = featured.map(({ kind, id, until }) => ({ kind, id, until }));
+  const busy = save.isPending || !networkSupportsFeatured;
 
   function move(index: number, delta: -1 | 1) {
     const next = [...current];
@@ -55,10 +61,26 @@ export function MarketplacePage({ operator }: { operator: PlatformOperator }) {
     save.mutate(next);
   }
 
+  const featureControl = (kind: FeaturedEntry['kind'], id: string, name: string) =>
+    current.some((e) => e.kind === kind && e.id === id) ? (
+      <span style={{ fontSize: 12.5, color: theme.textDim }}>Featured</span>
+    ) : (
+      canWrite && (
+        <Button
+          size="sm"
+          aria-label={`Feature ${name}`}
+          disabled={busy || current.length >= FEATURED_MAX}
+          onClick={() => save.mutate([...current, { kind, id, until: null }])}
+        >
+          Feature
+        </Button>
+      )
+    );
+
   return (
     <Page
       title="Marketplace"
-      subtitle="Featured brands sit above every other program on the public marketplace and at the top of creators’ Discover feed."
+      subtitle="Featured brands and programs sit above everything else on the public marketplace and at the top of creators’ Discover feed."
     >
       {!canWrite && (
         <div
@@ -87,7 +109,7 @@ export function MarketplacePage({ operator }: { operator: PlatformOperator }) {
             marginBottom: 16,
           }}
         >
-          The Network hasn’t been updated for featured placement yet, so changes here won’t save.
+          Featuring is off until the Network is updated.
         </div>
       )}
 
@@ -100,63 +122,86 @@ export function MarketplacePage({ operator }: { operator: PlatformOperator }) {
           <SectionHeading>Featured</SectionHeading>
           {featured.length === 0 ? (
             <Card style={{ color: theme.textDim, fontSize: 13.5, marginBottom: 28 }}>
-              Nothing featured. Feature a brand below to pin it above every other listing.
+              Nothing featured. Feature a brand or program below to pin it above every other listing.
             </Card>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 28 }}>
-              {featured.map((v, i) => (
-                <VendorRow key={v.id} vendor={v} rank={i + 1}>
-                  {canWrite && (
-                    <>
-                      <UntilInput
-                        value={v.featuredUntil ?? null}
-                        disabled={busy}
-                        onCommit={(until) =>
-                          save.mutate(current.map((e) => (e.id === v.id ? { ...e, until } : e)))
-                        }
-                      />
-                      <IconButton label="Move up" disabled={busy || i === 0} onClick={() => move(i, -1)}>
-                        <ArrowUp size={14} />
-                      </IconButton>
-                      <IconButton
-                        label="Move down"
-                        disabled={busy || i === featured.length - 1}
-                        onClick={() => move(i, 1)}
-                      >
-                        <ArrowDown size={14} />
-                      </IconButton>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={busy}
-                        onClick={() => save.mutate(current.filter((e) => e.id !== v.id))}
-                      >
-                        Unfeature
-                      </Button>
-                    </>
-                  )}
-                </VendorRow>
+              {featured.map((p, i) => (
+                <Card key={`${p.kind}:${p.id}`} style={{ padding: '14px 16px' }}>
+                  <Row
+                    rank={i + 1}
+                    logoUrl={p.logoUrl}
+                    name={p.name}
+                    detail={`${p.detail} · ${p.until ? `ends ${formatDate(p.until)}` : 'no end date'}`}
+                    pills={[isExpired(p.until) ? 'Expired' : null, p.hiddenReason]}
+                  >
+                    {canWrite && (
+                      <>
+                        <UntilInput
+                          value={p.until}
+                          disabled={busy}
+                          onCommit={(until) => save.mutate(current.map((e, j) => (j === i ? { ...e, until } : e)))}
+                        />
+                        <IconButton label="Move up" disabled={busy || i === 0} onClick={() => move(i, -1)}>
+                          <ArrowUp size={14} />
+                        </IconButton>
+                        <IconButton
+                          label="Move down"
+                          disabled={busy || i === featured.length - 1}
+                          onClick={() => move(i, 1)}
+                        >
+                          <ArrowDown size={14} />
+                        </IconButton>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={busy}
+                          onClick={() => save.mutate(current.filter((_, j) => j !== i))}
+                        >
+                          Unfeature
+                        </Button>
+                      </>
+                    )}
+                  </Row>
+                </Card>
               ))}
             </div>
           )}
 
           <SectionHeading>Listed brands</SectionHeading>
-          {others.length === 0 ? (
+          {listed.length === 0 ? (
             <Card style={{ color: theme.textDim, fontSize: 13.5 }}>No other brands are listed on the marketplace.</Card>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {others.map((v) => (
-                <VendorRow key={v.id} vendor={v}>
-                  {canWrite && (
-                    <Button
-                      size="sm"
-                      disabled={busy || !networkSupportsFeatured || current.length >= 24}
-                      onClick={() => save.mutate([...current, { id: v.id, until: null }])}
-                    >
-                      Feature
-                    </Button>
+              {listed.map((v) => (
+                <Card key={v.id} style={{ padding: '14px 16px' }}>
+                  <Row logoUrl={v.logoUrl ?? null} name={nameOf(v)} detail={brandDetail(v)}>
+                    {featureControl('brand', v.id, nameOf(v))}
+                  </Row>
+                  {/* A brand's only program is what its own card already shows. */}
+                  {programsOf(v).length > 1 && (
+                    <details open={programsOf(v).length <= OPEN_PROGRAMS_MAX} style={{ marginTop: 12, paddingLeft: 44 }}>
+                      <summary style={{ cursor: 'pointer', fontSize: 12.5, color: theme.textMuted }}>Programs</summary>
+                      <ul aria-label={`${nameOf(v)} programs`} style={{ listStyle: 'none', margin: '8px 0 0', padding: 0 }}>
+                        {programsOf(v).map((o) => (
+                          <li
+                            key={o.id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 12,
+                              padding: '8px 0',
+                              borderTop: `1px solid ${theme.borderSubtle}`,
+                            }}
+                          >
+                            <span style={{ flex: 1, minWidth: 0, fontSize: 13.5 }}>{o.title}</span>
+                            {featureControl('program', o.id, o.title)}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
                   )}
-                </VendorRow>
+                </Card>
               ))}
             </div>
           )}
@@ -166,50 +211,118 @@ export function MarketplacePage({ operator }: { operator: PlatformOperator }) {
   );
 }
 
+interface Placement extends FeaturedEntry {
+  name: string;
+  logoUrl: string | null;
+  detail: string;
+  /** Why it isn't showing: featuring never overrides the listing rules. */
+  hiddenReason: string | null;
+}
+
+/** The featured brands and programs in rank order. */
+function placementsOf(vendors: NetworkVendor[]): Placement[] {
+  const ranked: Array<Placement & { rank: number }> = [];
+  for (const v of vendors) {
+    if (v.featuredRank != null) {
+      ranked.push({
+        kind: 'brand',
+        id: v.id,
+        until: v.featuredUntil ?? null,
+        rank: v.featuredRank,
+        name: nameOf(v),
+        logoUrl: v.logoUrl ?? null,
+        detail: brandDetail(v),
+        hiddenReason: brandHiddenReason(v),
+      });
+    }
+    for (const o of v.offerings ?? []) {
+      if (o.featuredRank == null) continue;
+      ranked.push({
+        kind: 'program',
+        id: o.id,
+        until: o.featuredUntil,
+        rank: o.featuredRank,
+        name: o.title,
+        logoUrl: o.logoUrl ?? v.logoUrl ?? null,
+        detail: `Program by ${nameOf(v)}`,
+        hiddenReason: brandUnlistedReason(v) ?? (o.published ? null : 'Not shown — program isn’t published'),
+      });
+    }
+  }
+  return ranked.sort((a, b) => a.rank - b.rank);
+}
+
+function isExpired(until: string | null): boolean {
+  return !!until && new Date(until).getTime() <= Date.now();
+}
+
+/** Its published programs. */
+function programsOf(v: NetworkVendor): NetworkVendorProgram[] {
+  return (v.offerings ?? []).filter((o) => o.published);
+}
+
+function brandUnlistedReason(v: NetworkVendor): string | null {
+  if (v.status !== 'active') return `Not shown — brand is ${v.status}`;
+  if ((v.reviewStatus ?? 'approved') !== 'approved') return 'Not shown — brand is awaiting review';
+  return null;
+}
+
+function brandHiddenReason(v: NetworkVendor): string | null {
+  const unlisted = brandUnlistedReason(v);
+  if (unlisted) return unlisted;
+  if ((v.publishedOfferingCount ?? 0) === 0) return 'Not shown — no published programs';
+  // A program with its own card isn't repeated on its brand's.
+  const programs = programsOf(v);
+  const allOnTheirOwn =
+    programs.length > 0 && programs.every((o) => o.featuredRank != null && !isExpired(o.featuredUntil));
+  return allOnTheirOwn ? 'Not shown — its programs have their own cards' : null;
+}
+
 /** On the marketplace right now: live credential, approved, something published. */
 function isListed(v: NetworkVendor): boolean {
-  return v.status === 'active' && (v.reviewStatus ?? 'approved') === 'approved' && (v.publishedOfferingCount ?? 0) > 0;
+  return brandUnlistedReason(v) === null && (v.publishedOfferingCount ?? 0) > 0;
 }
 
 function nameOf(v: NetworkVendor): string {
   return v.displayName ?? v.id;
 }
 
-function VendorRow({ vendor: v, rank, children }: { vendor: NetworkVendor; rank?: number; children?: React.ReactNode }) {
+function brandDetail(v: NetworkVendor): string {
   const programs = v.publishedOfferingCount ?? 0;
   const partners = v.partnerCount ?? 0;
-  const expired = !!v.featuredUntil && new Date(v.featuredUntil).getTime() <= Date.now();
-  // Why a featured brand isn't actually showing — featuring never overrides
-  // the listing rules.
-  const hiddenReason =
-    rank === undefined || isListed(v)
-      ? null
-      : v.status !== 'active'
-        ? `Not shown — brand is ${v.status}`
-        : (v.reviewStatus ?? 'approved') !== 'approved'
-          ? 'Not shown — brand is awaiting review'
-          : 'Not shown — no published programs';
+  return `${programs} program${programs === 1 ? '' : 's'} · ${partners} partner${partners === 1 ? '' : 's'}`;
+}
+
+function Row({
+  rank,
+  logoUrl,
+  name,
+  detail,
+  pills = [],
+  children,
+}: {
+  rank?: number;
+  logoUrl: string | null;
+  name: string;
+  detail: string;
+  pills?: Array<string | null>;
+  children?: React.ReactNode;
+}) {
   return (
-    <Card style={{ padding: '14px 16px' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-        {rank !== undefined && (
-          <div style={{ width: 18, textAlign: 'center', fontSize: 13, fontWeight: 600, color: theme.textDim }}>{rank}</div>
-        )}
-        <Logo url={v.logoUrl ?? null} name={nameOf(v)} />
-        <div style={{ flex: 1, minWidth: 160 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 14.5, fontWeight: 600 }}>{nameOf(v)}</span>
-            {expired && <Pill>Expired</Pill>}
-            {hiddenReason && <Pill>{hiddenReason}</Pill>}
-          </div>
-          <div style={{ fontSize: 12, color: theme.textDim, marginTop: 3 }}>
-            {programs} program{programs === 1 ? '' : 's'} · {partners} partner{partners === 1 ? '' : 's'}
-            {rank !== undefined && (v.featuredUntil ? ` · ends ${formatDate(v.featuredUntil)}` : ' · no end date')}
-          </div>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+      {rank !== undefined && (
+        <div style={{ width: 18, textAlign: 'center', fontSize: 13, fontWeight: 600, color: theme.textDim }}>{rank}</div>
+      )}
+      <Logo url={logoUrl} name={name} />
+      <div style={{ flex: 1, minWidth: 160 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 14.5, fontWeight: 600 }}>{name}</span>
+          {pills.map((text) => text && <Pill key={text}>{text}</Pill>)}
         </div>
-        {children && <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>{children}</div>}
+        <div style={{ fontSize: 12, color: theme.textDim, marginTop: 3 }}>{detail}</div>
       </div>
-    </Card>
+      {children && <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>{children}</div>}
+    </div>
   );
 }
 

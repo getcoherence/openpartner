@@ -141,16 +141,21 @@ export async function syncCampaignToMarketplace(
 }
 
 /**
- * Cover + video for the listing. The Network only accepts an https cover
- * (it renders on the public marketplace), and one refused field fails the
- * whole offering write — so a self-host serving uploads over plain http
- * lists without a cover rather than not syncing at all. An older Network
- * that predates these fields ignores them.
+ * Cover, logo + video for the listing. The Network only accepts https
+ * images (they render on the public marketplace), and one refused field
+ * fails the whole offering write — so a self-host serving uploads over
+ * plain http lists without them rather than not syncing at all. An older
+ * Network that predates these fields ignores them.
  */
-function mediaPayload(campaign: ProgramRow): { coverImageUrl: string | null; videoUrl: string | null } {
-  const cover = campaign.marketplaceCoverUrl;
+function mediaPayload(campaign: ProgramRow): {
+  coverImageUrl: string | null;
+  logoUrl: string | null;
+  videoUrl: string | null;
+} {
+  const https = (url: string | null) => (url?.startsWith('https://') ? url : null);
   return {
-    coverImageUrl: cover && cover.startsWith('https://') ? cover : null,
+    coverImageUrl: https(campaign.marketplaceCoverUrl),
+    logoUrl: https(campaign.marketplaceLogoUrl),
     videoUrl: campaign.marketplaceVideoUrl ?? null,
   };
 }

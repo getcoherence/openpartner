@@ -1,4 +1,4 @@
-import express, { Router } from 'express';
+import express, { Router, type RequestHandler } from 'express';
 import { TABLES } from '@openpartner/db';
 import { requireAuth, requireAdmin } from '../auth.js';
 import { afterCommit, tenantOf } from '../tenancy.js';
@@ -105,21 +105,20 @@ uploadsRouter.post(
   },
 );
 
-// ---------- Program cover upload ----------
+// ---------- Program cover + logo upload ----------
 //
-// Wide banner for a program's marketplace card + detail page. Returns the
-// URL instead of stamping a row: the program editor holds it until Save,
-// and the program routes only accept a cover under this tenant's
-// program-covers/ prefix, so nothing else can be passed off as one.
-uploadsRouter.post(
-  '/uploads/program-cover',
-  express.raw({
-    type: ['image/jpeg', 'image/png', 'image/webp'],
-    limit: MAX_UPLOAD_BYTES,
-  }),
-  requireAuth,
-  requireAdmin,
-  async (req, res) => {
+// The wide banner for a program's marketplace card + detail page, and the
+// program's own logo. Both return the URL instead of stamping a row: the
+// program editor holds it until Save, and the program routes only accept an
+// image under this tenant's matching prefix, so nothing else can be passed
+// off as one.
+const programImageBody = express.raw({
+  type: ['image/jpeg', 'image/png', 'image/webp'],
+  limit: MAX_UPLOAD_BYTES,
+});
+
+function storeProgramImage(folder: 'program-covers' | 'program-logos'): RequestHandler {
+  return async (req, res) => {
     const { tenantId } = tenantOf(req);
     // Guarded local, not req.body — see the logo route above. byteLength,
     // not length: CodeQL doesn't treat Buffer.isBuffer as a guard, so a
@@ -136,10 +135,25 @@ uploadsRouter.post(
       if (err instanceof UploadError) return res.status(400).json({ error: err.code, detail: err.message });
       throw err;
     }
-    const key = newUploadKey(`tenants/${tenantId}/program-covers`, validated.ext);
+    const key = newUploadKey(`tenants/${tenantId}/${folder}`, validated.ext);
     await getStorage().put(key, body, { contentType: validated.contentType });
     res.json({ url: getStorage().publicUrl(key) });
-  },
+  };
+}
+
+uploadsRouter.post(
+  '/uploads/program-cover',
+  programImageBody,
+  requireAuth,
+  requireAdmin,
+  storeProgramImage('program-covers'),
+);
+uploadsRouter.post(
+  '/uploads/program-logo',
+  programImageBody,
+  requireAuth,
+  requireAdmin,
+  storeProgramImage('program-logos'),
 );
 
 // ---------- Brand asset image upload ----------

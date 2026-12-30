@@ -2,7 +2,8 @@
  * Program marketplace media — cover image + video.
  *
  *   - POST /uploads/program-cover stores the image under this tenant's
- *     program-covers/ prefix and returns its URL
+ *     program-covers/ prefix and returns its URL; /uploads/program-logo the
+ *     same under program-logos/
  *   - programs accept only a cover from that prefix, and only a YouTube /
  *     Vimeo / Loom video (stored as its canonical URL)
  *   - the listing sync sends both to the Network, dropping a non-https
@@ -39,6 +40,7 @@ const auth = { Authorization: `Bearer ${ADMIN_KEY}` };
 
 const YT = 'dQw4w9WgXcQ';
 const COVER_PREFIX = `https://cdn.example.test/uploads/tenants/${DEFAULT_TENANT_ID}/program-covers/`;
+const LOGO_PREFIX = `https://cdn.example.test/uploads/tenants/${DEFAULT_TENANT_ID}/program-logos/`;
 
 describe('program video parser (shared with the Network)', () => {
   it('canonicalizes allowlisted links and builds trusted embeds', () => {
@@ -149,8 +151,59 @@ async function createProgram(extra: Record<string, unknown>) {
   return res;
 }
 
+async function uploadLogo(): Promise<string> {
+  const res = await request(app)
+    .post('/uploads/program-logo')
+    .set(auth)
+    .set('Content-Type', 'image/png')
+    .send(Buffer.from('a-square-logo'));
+  expect(res.status).toBe(200);
+  return res.body.url as string;
+}
+
 const offeringWrite = (method: 'POST' | 'PATCH') =>
   netCalls.find((c) => c.method === method && c.path.startsWith('/vendors/me/offerings'));
+
+describe.skipIf(skipIntegration)('program logo', () => {
+  it('uploads under its own prefix, saves, syncs as logoUrl, and clears', async () => {
+    const logo = await uploadLogo();
+    expect(logo.startsWith(LOGO_PREFIX)).toBe(true);
+
+    const created = await createProgram({ marketplaceLogoUrl: logo });
+    expect(created.status).toBe(201);
+    expect(created.body.marketplaceLogoUrl).toBe(logo);
+    expect(offeringWrite('POST')?.body).toMatchObject({ logoUrl: logo, coverImageUrl: null });
+
+    netCalls = [];
+    const cleared = await request(app)
+      .patch(`/programs/${created.body.id}`)
+      .set(auth)
+      .send({ marketplaceLogoUrl: null });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body.marketplaceLogoUrl).toBeNull();
+    expect(offeringWrite('PATCH')?.body).toMatchObject({ logoUrl: null });
+  });
+
+  it('refuses an image that is not this tenant’s logo upload', async () => {
+    const cover = await uploadCover();
+    for (const url of ['https://tracker.example/pixel.png', cover]) {
+      const res = await createProgram({ marketplaceLogoUrl: url });
+      expect(res.status).toBe(400);
+      expect(res.body.detail.fieldErrors.marketplaceLogoUrl).toBeDefined();
+    }
+    const program = await createProgram({});
+    const patched = await request(app)
+      .patch(`/programs/${program.body.id}`)
+      .set(auth)
+      .send({ marketplaceLogoUrl: cover });
+    expect(patched.status).toBe(400);
+  });
+
+  it('is admin-only', async () => {
+    const res = await request(app).post('/uploads/program-logo').set('Content-Type', 'image/png').send(Buffer.from('x'));
+    expect(res.status).toBe(401);
+  });
+});
 
 describe.skipIf(skipIntegration)('program cover + video', () => {
   it('uploads a cover under the tenant prefix', async () => {
