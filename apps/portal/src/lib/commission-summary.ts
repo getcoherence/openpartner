@@ -16,6 +16,8 @@
  *   [{ trigger:'every', eventType:'invoice_paid', type:'percent', value:30,
  *      products:[{ id:'prod_pro', name:'Pro' }, { id:'prod_team', name:'Team' }] }]
  *     → "30% on every invoice (Pro and Team only)"
+ *   Several rules, all limited to the same products, name them once:
+ *     → "50% on first invoice + 10% on every subsequent invoice (both on Pro and Team only)"
  *
  * A slab rule renders as the range between its lowest and highest step,
  * never as the top rate alone: a headline "15%" would promise every
@@ -65,12 +67,13 @@ export function renderCommissionSummary(
   defaultCurrency = 'USD',
 ): string {
   if (!rules || rules.length === 0) return '—';
-  const partner = rules.map((rule) => formatSubRule(rule, defaultCurrency)).join(' + ');
+  const shared = sharedProductPhrase(rules);
+  const partner = rules.map((rule) => formatSubRule(rule, defaultCurrency, shared === '')).join(' + ') + shared;
   const customer = customerReward ? formatCustomerReward(customerReward) : null;
   return customer ? `${partner} — customers get ${customer}` : partner;
 }
 
-function formatSubRule(rule: CommissionSubRuleLike, defaultCurrency: string): string {
+function formatSubRule(rule: CommissionSubRuleLike, defaultCurrency: string, nameProducts: boolean): string {
   const amount = formatAmount(rule, defaultCurrency);
   const eventPhrase = formatEventPhrase(rule.trigger, rule.eventType);
   const recurringPhrase = rule.recurring
@@ -79,7 +82,7 @@ function formatSubRule(rule: CommissionSubRuleLike, defaultCurrency: string): st
       : ''
     : '';
   const recurringPrefix = rule.recurring && rule.trigger !== 'first' ? ' recurring' : '';
-  return `${amount}${recurringPrefix}${eventPhrase}${formatProductPhrase(rule)}${recurringPhrase}${formatSlabPhrase(rule)}`;
+  return `${amount}${recurringPrefix}${eventPhrase}${nameProducts ? formatProductPhrase(rule) : ''}${recurringPhrase}${formatSlabPhrase(rule)}`;
 }
 
 function formatAmount(rule: CommissionSubRuleLike, defaultCurrency: string): string {
@@ -110,16 +113,39 @@ function money(value: number, currency?: string): string {
  *  A list that's present but unreadable pays on nothing, and says so. */
 function formatProductPhrase(rule: CommissionSubRuleLike): string {
   if (rule.products === undefined) return '';
+  const refs = readableProducts(rule);
+  return refs ? ` (${productNames(refs)} only)` : ' (no products)';
+}
+
+/** " (both on Pro and Team only)" when every one of several rules is limited
+ *  to the same products, so the summary names them once. Says "both"/"all":
+ *  after the last rule, a bare "(Pro only)" would read as that rule's own
+ *  limit. '' when the rules differ, or one is unlimited or unreadable. */
+function sharedProductPhrase(rules: CommissionSubRuleLike[]): string {
+  if (rules.length < 2) return '';
+  const lists = rules.map(readableProducts);
+  const first = lists[0];
+  if (!first) return '';
+  const key = (refs: ProductRefs) => JSON.stringify([...new Set(refs.map((r) => r.id))].sort());
+  if (!lists.every((refs) => refs && key(refs) === key(first))) return '';
+  return ` (${rules.length === 2 ? 'both' : 'all'} on ${productNames(first)} only)`;
+}
+
+type ProductRefs = NonNullable<CommissionSubRuleLike['products']>;
+
+/** The rule's products, or null when it has no list or an unreadable one. */
+function readableProducts(rule: CommissionSubRuleLike): ProductRefs | null {
   const refs = Array.isArray(rule.products) ? rule.products : [];
-  if (refs.length === 0 || refs.some((r) => !r || typeof r.id !== 'string' || r.id.length === 0)) return ' (no products)';
+  return refs.length === 0 || refs.some((r) => !r || typeof r.id !== 'string' || r.id.length === 0) ? null : refs;
+}
+
+/** "Pro", "Pro and Team", "Pro, Team and 3 more". */
+function productNames(refs: ProductRefs): string {
   const names = refs.map((r) => r.name?.trim() || r.id);
-  const list =
-    names.length === 1
-      ? names[0]
-      : names.length <= 3
-        ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
-        : `${names.slice(0, 2).join(', ')} and ${names.length - 2} more`;
-  return ` (${list} only)`;
+  if (names.length === 1) return names[0]!;
+  return names.length <= 3
+    ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+    : `${names.slice(0, 2).join(', ')} and ${names.length - 2} more`;
 }
 
 function formatSlabPhrase(rule: CommissionSubRuleLike): string {
